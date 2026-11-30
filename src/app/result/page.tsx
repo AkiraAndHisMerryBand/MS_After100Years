@@ -10,6 +10,7 @@ import styles from "./result.module.css";
 import type { Environment, ApiResult, ReleaseData } from "@/lib/types";
 import { environmentStyles, parameters } from "@/lib/constants";
 
+import { releaseCreature } from "@/lib/api";
 
 // 生息環境が正しいか確認する
 function isEnvironment(value: unknown): value is Environment {
@@ -24,6 +25,12 @@ export default function ResultPage() {
 
   // 来場者が入力する名前
   const [creatureName, setCreatureName] = useState("");
+
+  // 放出処理中かどうか
+const [isReleasing, setIsReleasing] = useState(false);
+
+// 放出時のエラーメッセージ
+const [releaseError, setReleaseError] = useState("");
 
   useEffect(() => {
     const saved = sessionStorage.getItem("creatureTestResult");
@@ -70,16 +77,31 @@ export default function ResultPage() {
     }
   }, [router]);
   
-  // 生き物を放つボタン
-  const handleRelease = () => {
-    if (!creatureData) {
-      return;
-    }
+// 生き物を放つボタン
+const handleRelease = async () => {
+  if (!creatureData || !creatureName.trim() || isReleasing) {
+    return;
+  }
+
+  if (!creatureData.creature_id) {
+    setReleaseError("生物IDが取得できませんでした");
+    return;
+  }
+
+  setIsReleasing(true);
+  setReleaseError("");
+
+  try {
+    // Backendへ放出リクエストを送信
+    await releaseCreature(
+      creatureData.creature_id,
+      creatureName
+    );
 
     const data = creatureData.receiveData;
 
     const releaseData: ReleaseData = {
-      id: creatureData.id || "",
+      id: creatureData.creature_id,
       name: creatureName.trim(),
       environment: data.environment,
       parameters: {
@@ -90,17 +112,29 @@ export default function ResultPage() {
         predators: data.predators,
       },
       imageUrl: creatureData.imageUrl || "",
-      description: creatureData.description || "",
+      description: creatureData.creature.description || "",
     };
 
-    // 生き物の情報を保存
+    // 放出成功後に生き物の情報を保存
     sessionStorage.setItem(
       "releasedCreature",
       JSON.stringify(releaseData)
     );
 
     router.push("/reset");
-  };
+
+  } catch (error) {
+    console.error("生物の放出に失敗しました:", error);
+
+    setReleaseError(
+      error instanceof Error
+        ? error.message
+        : "生物の放出に失敗しました"
+    );
+
+    setIsReleasing(false);
+  }
+};
 
   // データの読み込み待ち
   if (!creatureData) {
@@ -206,10 +240,15 @@ export default function ResultPage() {
             type="button"
             className={styles.evolveButton}
             onClick={handleRelease}
-            disabled={!creatureName.trim()}
+            disabled={!creatureName.trim() || isReleasing}
           >
-            この生き物を放つ
+            {isReleasing ? "放出中..." : "この生き物を放つ"}
           </button>
+
+          {/* 放出時のエラー表示 */}
+          {releaseError && (
+            <p role="alert">{releaseError}</p>
+          )}
 
         </div>
       </section>
