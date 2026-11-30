@@ -1,14 +1,14 @@
-
 "use client";
 
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import type { CSSProperties } from "react";
 import styles from "./result.module.css";
 
 import type { Environment, ApiResult, ReleaseData } from "@/lib/types";
 import { environmentStyles, parameters } from "@/lib/constants";
+import { releaseCreature } from "@/lib/api";
 
 
 // 生息環境が正しいか確認する
@@ -24,6 +24,16 @@ export default function ResultPage() {
 
   // 来場者が入力する名前
   const [creatureName, setCreatureName] = useState("");
+
+  // 放出APIの送信状態
+  const [isReleasing, setIsReleasing] = useState(false);
+
+  // 二重送信防止
+  const releaseLock = useRef(false);
+
+  // 放出APIのエラーメッセージ
+  const [releaseError, setReleaseError] = useState("");
+
 
   useEffect(() => {
     const saved = sessionStorage.getItem("creatureTestResult");
@@ -69,18 +79,70 @@ export default function ResultPage() {
       router.push("/error");
     }
   }, [router]);
-  
+
+
   // 生き物を放つボタン
-  const handleRelease = () => {
-    if (!creatureData) {
+  const handleRelease = async () => {
+    if (!creatureData || releaseLock.current) {
+      return;
+    }
+
+    const name = creatureName.trim();
+
+    // 生成された生物のID
+    // 正式なIDの取得方法が決まり次第確認する
+    const creatureId = creatureData.id;
+
+    // 名前の検証
+    if (!name || name.length > 100) {
+      setReleaseError("生物名は1〜100文字で入力してください");
+      return;
+    }
+
+    // UUID形式の検証
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (
+      typeof creatureId !== "string" ||
+      !uuidPattern.test(creatureId)
+    ) {
+      setReleaseError("生物IDが正しくありません");
       return;
     }
 
     const data = creatureData.receiveData;
 
+    // API送信開始
+    releaseLock.current = true;
+    setIsReleasing(true);
+    setReleaseError("");
+
+    try {
+    // 放出APIにリクエストを送信
+    const result = await releaseCreature(creatureId, name);
+
+    console.log("放出成功:", result);
+
+    } catch (error) {
+      console.error("放出処理に失敗しました:", error);
+
+      setReleaseError(
+        error instanceof Error
+          ? error.message
+          : "放出に失敗しました"
+      );
+
+      // 再操作できるようにする
+      releaseLock.current = false;
+      setIsReleasing(false);
+      return;
+    }
+
+    // 放出成功後に保存するデータ
     const releaseData: ReleaseData = {
-      id: creatureData.id || "",
-      name: creatureName.trim(),
+      id: creatureId,
+      name: name,
       environment: data.environment,
       parameters: {
         temperature: data.temperature,
@@ -93,14 +155,24 @@ export default function ResultPage() {
       description: creatureData.description || "",
     };
 
-    // 生き物の情報を保存
-    sessionStorage.setItem(
-      "releasedCreature",
-      JSON.stringify(releaseData)
-    );
+    try {
+      // 生き物の情報を保存
+      sessionStorage.setItem(
+        "releasedCreature",
+        JSON.stringify(releaseData)
+      );
 
-    router.push("/reset");
+      // リセット画面へ遷移
+      router.push("/reset");
+
+    } catch (error) {
+      console.error("放出後の処理に失敗しました:", error);
+
+      // APIは成功しているため再送信しない
+      router.push("/error");
+    }
   };
+
 
   // データの読み込み待ち
   if (!creatureData) {
@@ -197,7 +269,11 @@ export default function ResultPage() {
             placeholder="生き物の名前を入力"
             aria-label="生き物の名前"
             value={creatureName}
-            onChange={(event) => setCreatureName(event.target.value)}
+            disabled={isReleasing}
+            onChange={(event) => {
+              setCreatureName(event.target.value);
+              setReleaseError("");
+            }}
           />
 
 
@@ -206,10 +282,20 @@ export default function ResultPage() {
             type="button"
             className={styles.evolveButton}
             onClick={handleRelease}
-            disabled={!creatureName.trim()}
+            disabled={!creatureName.trim() || isReleasing}
           >
-            この生き物を放つ
+            {isReleasing
+              ? "放出処理中..."
+              : "この生き物を放つ"}
           </button>
+
+
+          {/* 放出APIのエラーメッセージ */}
+          {releaseError && (
+            <p className={styles.releaseError} role="alert">
+              {releaseError}
+            </p>
+          )}
 
         </div>
       </section>
