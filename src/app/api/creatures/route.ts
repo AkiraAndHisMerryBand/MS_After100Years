@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { saveCreatureAsset } from "@/lib/assetStorage";
+import { readFile } from "node:fs/promises";
 
+export const runtime = "nodejs";
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
@@ -147,17 +150,51 @@ export async function POST(request: NextRequest) {
     }
 
     console.log("生物登録成功:", data);
+    // テスト用画像の読み込み
+// 将来的にAIが生成した画像へ置き換える
+const fileData = await readFile(
+  "C:/asset-test/sample.png"
+);
 
-    // フロントへ登録結果を返す
-    return NextResponse.json(
-      {
-        message: "生物登録成功",
-        receiveData: body,
-        creature_id: data.id,
-        creature: data,
-      },
-      { status: 201 }
-    );
+// 生物IDに紐付けて画像を保存
+const asset = await saveCreatureAsset(
+  data.id,
+  "image.png",
+  fileData
+);
+
+// アセット情報をDBに登録
+const { error: assetError } = await supabase
+  .from("generation_assets")
+  .insert({
+    creature_id: data.id,
+    asset_type: "image",
+    storage_path: asset.storage_path,
+    file_format: asset.file_format,
+    file_size: asset.file_size,
+  });
+
+if (assetError) {
+  console.error("アセット登録エラー:", assetError);
+
+  return NextResponse.json(
+    { error: "アセット情報の登録に失敗しました" },
+    { status: 500 }
+  );
+}
+
+console.log("画像保存・アセット登録成功:", asset);
+// フロントへ登録結果を返す
+return NextResponse.json(
+  {
+    message: "生物登録成功",
+    receiveData: body,
+    creature_id: data.id,
+    creature: data,
+    imageUrl: `/api/assets/${data.id}/image`,
+  },
+  { status: 201 }
+);
   } catch (error) {
     console.error(error);
 
