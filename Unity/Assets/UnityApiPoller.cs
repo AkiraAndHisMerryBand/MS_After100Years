@@ -32,11 +32,19 @@ public class ConfigData
     public string apiUrl;
 }
 
+// バックエンドから返される可能性のあるエラー通知用クラス（必要に応じて拡張してください）
+[System.Serializable]
+public class ErrorResponse
+{
+    public string error;
+    public string message;
+}
+
 public class UnityApiPoller : MonoBehaviour
 {
     [Header("デフォルトのバックエンドURL（config.jsonがない場合のフォールバック）")]
-    public string apiUrl = "http://localhost:3000/api/unity/events";
-
+    public string apiUrl = "http://127.0.0.1:3000/api/display?environment=ocean";
+    
     // 既に生成した生物のIDを重複なく管理するセット
     private HashSet<string> spawnedCreatureIds = new HashSet<string>();
 
@@ -87,26 +95,37 @@ public class UnityApiPoller : MonoBehaviour
         }
     }
 
-    // コルーチンを安全に呼び出すための補助メソッド
-    private IEnumerator importCoroutineSafe(IEnumerator routine)
-    {
-        yield return StartCoroutine(routine);
-    }
-
     IEnumerator GetRequest(string uri)
     {
         using (UnityWebRequest webRequest = UnityWebRequest.Get(uri))
         {
             yield return webRequest.SendWebRequest();
 
+            // 1. 【バックエンドとの接続エラー】（ネットワーク切断、URL間違い、サーバー停止など）
             if (webRequest.result == UnityWebRequest.Result.ConnectionError || 
                 webRequest.result == UnityWebRequest.Result.ProtocolError)
             {
-                Debug.LogError("通信エラー: " + webRequest.error);
+                Debug.LogError($"[通信エラー] バックエンドサーバーへの接続に失敗しました (URL: {uri})。エラー内容: {webRequest.error}");
             }
             else
             {
                 string jsonText = webRequest.downloadHandler.text;
+
+                // 2. 【Supabaseとの接続エラー / サーバー内部エラーの検知】
+                // バックエンド側がSupabase接続失敗時に {"error": "..."} などを返す想定のチェック
+                if (IsSupabaseConnectionError(jsonText))
+                {
+                    Debug.LogError($"[Supabase接続エラー] バックエンド経由でのSupabaseへの接続に失敗しました。レスポンス: {jsonText}");
+                    yield break;
+                }
+
+                // 3. 【Supabaseから中身が取れなかった場合】（データが空、またはIDが空の場合）
+                if (string.IsNullOrEmpty(jsonText) || jsonText == "{}" || jsonText == "[]")
+                {
+                    Debug.LogWarning("[データ取得警告] Supabaseから有効な中身（データ）が取得できませんでした（レスポンスが空です）。");
+                    yield break;
+                }
+
                 Debug.Log("【バックエンドからのデータ】: " + jsonText);
 
                 // 受信したJSONデータをパースしてオブジェクトを生成する処理
@@ -115,16 +134,41 @@ public class UnityApiPoller : MonoBehaviour
         }
     }
 
+    // バックエンドのレスポンスにSupabase接続エラーの兆候がないか判定するヘルパーメソッド
+    bool IsSupabaseConnectionError(string jsonText)
+    {
+        try
+        {
+            // エラーメッセージ用のJSON構造と一致するか簡易チェック
+            if (jsonText.Contains("supabase") && (jsonText.Contains("error") || jsonText.Contains("fail") || jsonText.Contains("connection")))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // パース失敗時は通常のJSONとして処理を続行させるため無視
+        }
+        return false;
+    }
+
     // JSONデータの変換と重複チェック・オブジェクト生成
     void ProcessReceivedData(string jsonText)
     {
         try
         {
-            // 単体オブジェクトとしてパース（リスト形式の場合は JsonHelper 等で配列化してください）
+            // 単体オブジェクトとしてパース
             CreatureData creature = JsonUtility.FromJson<CreatureData>(jsonText);
 
-            if (creature != null && !string.IsNullOrEmpty(creature.id))
+            if (creature != null)
             {
+                // データの中身（IDや名前）が空っぽの場合のチェック
+                if (string.IsNullOrEmpty(creature.id))
+                {
+                    Debug.LogWarning("[データ解析警告] 受信したJSONの構造に問題があるか、Supabase上のレコードのIDが空です。");
+                    return;
+                }
+
                 // すでに生成済みのIDかチェック
                 if (spawnedCreatureIds.Contains(creature.id))
                 {
@@ -144,24 +188,18 @@ public class UnityApiPoller : MonoBehaviour
         }
         catch (System.Exception e)
         {
-            Debug.LogError("JSONの変換に失敗しました: " + e.Message);
+            Debug.LogError($"[JSONパースエラー] 受信したデータの形式が不正です（マッピング失敗）: {e.Message} / 対象JSON: {jsonText}");
         }
     }
 
     // 球体オブジェクトを生成してパラメータを反映するメソッド
     void SpawnCreatureSphere(CreatureData creature)
     {
-        // プリミティブな球体を生成
         GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         
-        // 画面が重ならないようにランダムな位置に配置（または好みの座標に調整してください）
         sphere.transform.position = new Vector3(Random.Range(-5f, 5f), 1f, Random.Range(-5f, 5f));
-        
-        // 生成したオブジェクトの名前を生体名に変更
         sphere.name = $"Creature_{creature.name}_{creature.id}";
 
-        // 必要に応じてマテリアルや色を変更する処理をここに記述できます
-        // 例: 生物の環境に合わせて色を変えるなど
         Renderer renderer = sphere.GetComponent<Renderer>();
         if (renderer != null)
         {
