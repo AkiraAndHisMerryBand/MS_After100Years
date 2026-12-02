@@ -1,11 +1,34 @@
-import type { Environment, Parameters } from "./types";
+import type { Environment, Parameters, ApiResult } from "./types";
+
+// 体験を開始する
+export const createExperience = async (deviceId: string) => {
+    const response = await fetch("/api/experiences", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            device_id: deviceId,
+        }),
+    });
+
+    if (!response.ok) {
+        throw new Error(`体験開始に失敗しました（${response.status}）`);
+    }
+
+    const result = await response.json();
+
+    return result.experience.id as string;
+};
 
 // バックエンドに設定データを送信する
 export const createCreature = async (
     environment: Environment,
-    values: Parameters
-) => {
+    values: Parameters,
+    experienceId?: string
+): Promise<ApiResult> => {
     const requestData = {
+        experience_id: experienceId,
         environment: environment,
         temperature: values.temperature,
         space: values.space,
@@ -31,8 +54,7 @@ export const createCreature = async (
     return result;
 };
 
-
-// 生物の名前を確定して放出する
+// 生物を放出する
 export const releaseCreature = async (
     creatureId: string,
     name: string
@@ -44,20 +66,17 @@ export const releaseCreature = async (
         },
         body: JSON.stringify({
             creature_id: creatureId,
-            name: name,
+            name: name.trim(),
         }),
     });
 
-    const result = await response.json().catch(() => null);
+    const result = await response.json();
 
     if (!response.ok) {
         throw new Error(
-            result?.error ?? "放出に失敗しました"
+            result.error ||
+            `生物の放出に失敗しました（${response.status}）`
         );
-    }
-
-    if (response.status !== 201) {
-        throw new Error("放出登録の成功を確認できませんでした");
     }
 
     return result;

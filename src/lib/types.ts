@@ -25,16 +25,26 @@ export type ReleaseData = {
 export type ApiResult = {
     message: string;
 
-    receiveData: {
+    receiveData: Parameters & {
+        experience_id: string;
         environment: Environment;
-        temperature: number;
-        space: number;
-        brightness: number;
-        food: number;
-        predators: number;
     };
 
-    // 将来的に受け取る生物の情報
+    // DBが発行した生物ID
+    creature_id: string;
+
+    // DBに登録された生物情報
+    creature: {
+        id: string;
+        experience_id: string;
+        name: string | null;
+        environment: Environment;
+        parameters: Parameters;
+        description: string | null;
+        created_at: string;
+    };
+
+    // 既存のフロントとの互換性のため残す
     id?: string;
     name?: string;
     imageUrl?: string;

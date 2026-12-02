@@ -8,8 +8,7 @@ import styles from "./loading.module.css";
 
 import { environmentStyles } from "@/lib/constants";
 import { getEnvironment, getParameters } from "@/lib/params";
-import { createCreature } from "@/lib/api";
-
+import { createExperience, createCreature } from "@/lib/api";
 
 function LoadingContent(){
   const searchParams = useSearchParams();
@@ -42,8 +41,18 @@ function LoadingContent(){
 
         const values = getParameters(params);
 
-        // バックエンドに設定データを送信して結果を受け取る
-        const result = await createCreature(environment, values);
+        
+        // 体験開始・体験IDの取得
+        const experienceId = await createExperience("test-device-01");
+
+        console.log("作成された体験ID:", experienceId);
+
+        // バックエンドに体験IDと環境データを送信
+        const result = await createCreature(
+          environment,
+          values,
+          experienceId
+        );
 
         // 結果画面で利用できるように保存
         sessionStorage.setItem(
@@ -60,10 +69,10 @@ function LoadingContent(){
 
         // 通信完了後に結果画面へ移動
         router.push(`/result?${queryString}`);
-      } catch (err) {
-        console.error("バックエンド通信エラー:", err);
-        router.push(`/error?environment=${environment}`);
-      }
+        } catch (err) {
+          console.error("バックエンド通信エラー:", err);
+          router.push(`/error?environment=${environment}`);
+        }
     };
 
     void sendData();
