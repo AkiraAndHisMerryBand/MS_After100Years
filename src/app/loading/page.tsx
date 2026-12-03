@@ -1,4 +1,3 @@
-
 "use client";
 
 import { Suspense, useEffect, useRef } from "react";
@@ -8,9 +7,13 @@ import styles from "./loading.module.css";
 
 import { environmentStyles } from "@/lib/constants";
 import { getEnvironment, getParameters } from "@/lib/params";
-import { createExperience, createCreature } from "@/lib/api";
+import {
+  DEVICE_ID,
+  createExperience,
+  createCreature,
+} from "@/lib/api";
 
-function LoadingContent(){
+function LoadingContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
 
@@ -41,9 +44,11 @@ function LoadingContent(){
 
         const values = getParameters(params);
 
-        
         // 体験開始・体験IDの取得
-        const experienceId = await createExperience("test-device-01");
+        const experienceId = await createExperience(
+          DEVICE_ID,
+          environment
+        );
 
         console.log("作成された体験ID:", experienceId);
 
@@ -69,15 +74,15 @@ function LoadingContent(){
 
         // 通信完了後に結果画面へ移動
         router.push(`/result?${queryString}`);
-        } catch (err) {
-          console.error("バックエンド通信エラー:", err);
-          router.push(`/error?environment=${environment}`);
-        }
+
+      } catch (err) {
+        console.error("バックエンド通信エラー:", err);
+        router.push(`/error?environment=${environment}`);
+      }
     };
 
     void sendData();
   }, [environment, queryString, router]);
-
 
   return (
     <main
