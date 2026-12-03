@@ -17,10 +17,7 @@ import {
   parameters,
 } from "@/lib/constants";
 
-import {
-  DEVICE_ID,
-  releaseCreature,
-} from "@/lib/api";
+import { releaseCreature } from "@/lib/api";
 
 // 生息環境が正しいか確認する
 function isEnvironment(value: unknown): value is Environment {
@@ -64,16 +61,12 @@ export default function ResultPage() {
         throw new Error("生息環境が正しくありません");
       }
 
-      // 体験IDの確認
-      if (
-        typeof data.experience_id !== "string" ||
-        !data.experience_id
-      ) {
-        throw new Error("体験IDが取得できませんでした");
-      }
-
       // 生物情報の確認
-      if (!result.creature_id || !result.creature) {
+      if (
+        typeof result.creature_id !== "string" ||
+        !result.creature_id ||
+        !result.creature
+      ) {
         throw new Error("生物情報が取得できませんでした");
       }
 
@@ -120,14 +113,6 @@ export default function ResultPage() {
       return;
     }
 
-    const experienceId =
-      creatureData.receiveData.experience_id;
-
-    if (!experienceId) {
-      setReleaseError("体験IDが取得できませんでした");
-      return;
-    }
-
     const trimmedName = creatureName.trim();
 
     if (Array.from(trimmedName).length > 30) {
@@ -140,19 +125,30 @@ export default function ResultPage() {
 
     try {
       // Backendへ放出リクエストを送信
+      // 生物IDと名前のみ送信する
       const result = await releaseCreature(
-        DEVICE_ID,
-        experienceId,
         creatureData.creature_id,
         trimmedName
       );
 
+      // 放出結果を確認
+      if (!result.success) {
+        throw new Error(result.error.message);
+      }
+
+      if (
+        result.data.creature_id !== creatureData.creature_id ||
+        result.data.experience_status !== "completed"
+      ) {
+        throw new Error("放出結果が正しくありません");
+      }
+
       const data = creatureData.receiveData;
 
       const releaseData: ReleaseData = {
-        id: result.release.creature_id,
-        name: result.release.name,
-        environment: result.release.environment,
+        id: result.data.creature_id,
+        name: trimmedName,
+        environment: creatureData.creature.environment,
         parameters: {
           temperature: data.temperature,
           space: data.space,
