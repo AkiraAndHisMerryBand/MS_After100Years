@@ -89,13 +89,11 @@ export default function ResultPage() {
 
     const name = creatureName.trim();
 
-    // 生成された生物のID
-    // 正式なIDの取得方法が決まり次第確認する
-    const creatureId = creatureData.id;
+    const creatureId = creatureData.creature_id;
 
     // 名前の検証
-    if (!name || name.length > 100) {
-      setReleaseError("生物名は1〜100文字で入力してください");
+    if (!name || Array.from(name).length > 30) {
+      setReleaseError("生物名は1〜30文字で入力してください");
       return;
     }
 

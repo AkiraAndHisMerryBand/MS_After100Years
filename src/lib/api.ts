@@ -75,8 +75,6 @@ export const createCreature = async (
 
 // 生物を放出する
 export const releaseCreature = async (
-    deviceId: string,
-    experienceId: string,
     creatureId: string,
     name: string
 ): Promise<ReleaseResult> => {
@@ -86,8 +84,6 @@ export const releaseCreature = async (
             "Content-Type": "application/json",
         },
         body: JSON.stringify({
-            device_id: deviceId,
-            experience_id: experienceId,
             creature_id: creatureId,
             name: name.trim(),
         }),
