@@ -89,11 +89,11 @@ export const releaseCreature = async (
         }),
     });
 
-    const result = await response.json();
+    const result: ReleaseResult = await response.json();
 
-    if (!response.ok) {
+    if (!response.ok || !result.success) {
         throw new Error(
-            result.error ||
+            result.error?.message ||
             `生物の放出に失敗しました（${response.status}）`
         );
     }

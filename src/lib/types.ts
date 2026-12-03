@@ -68,15 +68,20 @@ export type ApiResult = {
 };
 
 /* 放出APIから受け取るデータ */
-export type ReleaseResult = {
-    message: string;
-
-    release: {
-        creature_id: string;
-        display_id: string;
-        asset_id: string;
-        name: string;
-        environment: Environment;
-        already_released: boolean;
+export type ReleaseResult =
+    | {
+        success: true;
+        data: {
+            creature_id: string;
+            experience_status: "completed";
+        };
+        error: null;
+    }
+    | {
+        success: false;
+        data: null;
+        error: {
+            code: string;
+            message: string;
+        };
     };
-};
