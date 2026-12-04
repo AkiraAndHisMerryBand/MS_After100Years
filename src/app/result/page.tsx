@@ -104,80 +104,62 @@ export default function ResultPage() {
       return;
     }
 
-    if (!creatureData.creature_id) {
-      setReleaseError("生物IDが取得できませんでした");
-      return;
-    }
-
-    // UUID形式の検証
+    const creatureId = creatureData.creature_id;
     const uuidPattern =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-    if (
-      typeof creatureId !== "string" ||
-      !uuidPattern.test(creatureId)
-    ) {
+    if (!uuidPattern.test(creatureId)) {
       setReleaseError("生物IDが正しくありません");
       return;
     }
 
-    const data = creatureData.receiveData;
+    const trimmedName = creatureName.trim();
+    const nameLength = Array.from(trimmedName).length;
+    if (nameLength === 0 || nameLength > 30) {
+      setReleaseError("生物名は1〜30文字で入力してください");
+      return;
+    }
 
-    // API送信開始
     releaseLock.current = true;
     setIsReleasing(true);
     setReleaseError("");
 
     try {
-      // Backendへ放出リクエストを送信
-      // 生物IDと名前のみ送信する
-      const result = await releaseCreature(
-        creatureData.creature_id,
-        trimmedName
-      );
+      const result = await releaseCreature(creatureId, trimmedName);
 
-      // 放出結果を確認
       if (!result.success) {
         throw new Error(result.error.message);
       }
-
       if (
-        result.data.creature_id !== creatureData.creature_id ||
+        result.data.creature_id !== creatureId ||
         result.data.experience_status !== "completed"
       ) {
         throw new Error("放出結果が正しくありません");
       }
+    } catch (error) {
+      console.error("放出処理に失敗しました:", error);
+      setReleaseError(error instanceof Error ? error.message : "放出に失敗しました");
+      releaseLock.current = false;
+      setIsReleasing(false);
+      return;
+    }
 
-      const data = creatureData.receiveData;
-
-      const releaseData: ReleaseData = {
-        id: result.data.creature_id,
-        name: trimmedName,
-        environment: creatureData.creature.environment,
-        parameters: {
-          temperature: data.temperature,
-          space: data.space,
-          brightness: data.brightness,
-          food: data.food,
-          predators: data.predators,
-        },
-        imageUrl: creatureData.imageUrl || "",
-        description: creatureData.creature.description || "",
-      };
+    const { environment, temperature, space, brightness, food, predators } =
+      creatureData.receiveData;
+    const releaseData: ReleaseData = {
+      id: creatureId,
+      name: trimmedName,
+      environment,
+      parameters: { temperature, space, brightness, food, predators },
+      imageUrl: creatureData.imageUrl || "",
+      description: creatureData.creature.description ?? creatureData.description ?? "",
+    };
 
     try {
-      // 生き物の情報を保存
-      sessionStorage.setItem(
-        "releasedCreature",
-        JSON.stringify(releaseData)
-      );
-
-      // リセット画面へ遷移
+      sessionStorage.setItem("releasedCreature", JSON.stringify(releaseData));
       router.push("/reset");
-
     } catch (error) {
       console.error("放出後の処理に失敗しました:", error);
-
       // APIは成功しているため再送信しない
       router.push("/error");
     }
@@ -203,7 +185,7 @@ export default function ResultPage() {
   };
 
   const imageUrl = creatureData.imageUrl || "";
-  const description = creatureData.description || "";
+  const description = creatureData.creature.description ?? creatureData.description ?? "";
 
   // 環境ごとの表示情報
   const style = environmentStyles[environment];
