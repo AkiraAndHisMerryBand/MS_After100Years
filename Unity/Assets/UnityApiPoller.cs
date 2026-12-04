@@ -29,27 +29,33 @@ public class CreatureParameters
 [System.Serializable]
 public class ConfigData
 {
-    public string apiUrl;
+    public string baseUrl;
 }
 
 public class UnityApiPoller : MonoBehaviour
 {
-    [Header("デフォルトのバックエンドURL（config.jsonがない場合のフォールバック）")]
-    public string apiUrl = "http://localhost:3000/api/unity/events";
+    [Header("バックエンドのベースURL（config.jsonがない場合のフォールバック）")]
+    public string baseUrl = "http://127.0.0.1:3000";
+
+    [Header("取得する環境（ocean / land / cave など）")]
+    public string targetEnvironment = "ocean";
 
     // 既に生成した生物のIDを重複なく管理するセット
     private HashSet<string> spawnedCreatureIds = new HashSet<string>();
 
     void Start()
     {
-        // 1. config.json からURLを読み込む処理
+        // 1. config.json からベースURLを読み込む処理
         LoadConfig();
 
-        // 2. 5秒ごとのポーリング処理を開始
-        StartCoroutine(PollBackendRoutine());
+        // 2. 起動時・再起動時に display_state のデータを一括取得して初期生成する
+        StartCoroutine(FetchInitialDisplayState());
+
+        // 3. 5秒ごとに display_events（新規登録・更新イベント）のポーリングを開始
+        StartCoroutine(PollDisplayEventsRoutine());
     }
 
-    // config.json から URL を読み込む
+    // config.json から ベースURL を読み込む
     void LoadConfig()
     {
         TextAsset jsonFile = Resources.Load<TextAsset>("config");
@@ -58,10 +64,10 @@ public class UnityApiPoller : MonoBehaviour
             try
             {
                 ConfigData config = JsonUtility.FromJson<ConfigData>(jsonFile.text);
-                if (!string.IsNullOrEmpty(config.apiUrl))
+                if (!string.IsNullOrEmpty(config.baseUrl))
                 {
-                    apiUrl = config.apiUrl;
-                    Debug.Log("config.json からURLを読み込みました: " + apiUrl);
+                    baseUrl = config.baseUrl;
+                    Debug.Log("config.json からベースURLを読み込みました: " + baseUrl);
                 }
             }
             catch (System.Exception e)
@@ -71,30 +77,18 @@ public class UnityApiPoller : MonoBehaviour
         }
         else
         {
-            Debug.Log("Resources/config.json が見つからないため、デフォルトのURLを使用します。");
+            Debug.Log("Resources/config.json が見つからないため、デフォルトのベースURLを使用します。");
         }
     }
 
-    IEnumerator PollBackendRoutine()
+    // ==========================================
+    // ① 起動時・再起動時: display_state から取得
+    // ==========================================
+    IEnumerator FetchInitialDisplayState()
     {
-        while (true)
-        {
-            // バックエンドデータ取得のコルーチンを直接呼び出して待機する
-            yield return StartCoroutine(GetRequest(apiUrl));
+        string uri = baseUrl + "/api/display?environment=" + targetEnvironment;
+        Debug.Log("[初期化] display_state にリクエスト送信: " + uri);
 
-            // 5秒ごとに繰り返し
-            yield return new WaitForSeconds(5f);
-        }
-    }
-
-    // コルーチンを安全に呼び出すための補助メソッド
-    private IEnumerator importCoroutineSafe(IEnumerator routine)
-    {
-        yield return StartCoroutine(routine);
-    }
-
-    IEnumerator GetRequest(string uri)
-    {
         using (UnityWebRequest webRequest = UnityWebRequest.Get(uri))
         {
             yield return webRequest.SendWebRequest();
@@ -102,66 +96,111 @@ public class UnityApiPoller : MonoBehaviour
             if (webRequest.result == UnityWebRequest.Result.ConnectionError || 
                 webRequest.result == UnityWebRequest.Result.ProtocolError)
             {
-                Debug.LogError("通信エラー: " + webRequest.error);
+                Debug.LogError("[通信エラー] display_state の取得に失敗しました: " + webRequest.error);
             }
             else
             {
                 string jsonText = webRequest.downloadHandler.text;
-                Debug.Log("【バックエンドからのデータ】: " + jsonText);
+                Debug.Log("【display_state からのデータ】: " + jsonText);
 
-                // 受信したJSONデータをパースしてオブジェクトを生成する処理
-                ProcessReceivedData(jsonText);
+                ProcessInitialDataList(jsonText);
             }
         }
     }
 
-    // JSONデータの変換と重複チェック・オブジェクト生成
-    void ProcessReceivedData(string jsonText)
+    // ==========================================
+    // ② 5秒ごと: display_events をポーリング
+    // ==========================================
+    IEnumerator PollDisplayEventsRoutine()
+    {
+        while (true)
+        {
+            yield return new WaitForSeconds(5f);
+
+            string uri = baseUrl + "/api/display-events?environment=" + targetEnvironment;
+            using (UnityWebRequest webRequest = UnityWebRequest.Get(uri))
+            {
+                yield return webRequest.SendWebRequest();
+
+                if (webRequest.result == UnityWebRequest.Result.ConnectionError || 
+                    webRequest.result == UnityWebRequest.Result.ProtocolError)
+                {
+                    Debug.LogError("[通信エラー] display_events のポーリングに失敗しました: " + webRequest.error);
+                }
+                else
+                {
+                    string jsonText = webRequest.downloadHandler.text;
+                    if (!string.IsNullOrEmpty(jsonText) && jsonText != "{}" && jsonText != "[]")
+                    {
+                        Debug.Log("【display_events からのデータ】: " + jsonText);
+                        ProcessEventData(jsonText);
+                    }
+                }
+            }
+        }
+    }
+
+    // 初期リストデータ（display_state）のパース処理
+    void ProcessInitialDataList(string jsonText)
     {
         try
         {
-            // 単体オブジェクトとしてパース（リスト形式の場合は JsonHelper 等で配列化してください）
+            CreatureData[] creatures = JsonHelper.FromJson<CreatureData>(jsonText);
+
+            if (creatures != null)
+            {
+                foreach (var creature in creatures)
+                {
+                    if (creature != null && !string.IsNullOrEmpty(creature.id))
+                    {
+                        if (!spawnedCreatureIds.Contains(creature.id))
+                        {
+                            spawnedCreatureIds.Add(creature.id);
+                            SpawnCreatureSphere(creature);
+                        }
+                    }
+                }
+            }
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogError("[JSONパースエラー (InitialState)] " + e.Message + " / 対象JSON: " + jsonText);
+        }
+    }
+
+    // 新規イベントデータ（display_events）のパース処理
+    void ProcessEventData(string jsonText)
+    {
+        try
+        {
             CreatureData creature = JsonUtility.FromJson<CreatureData>(jsonText);
 
             if (creature != null && !string.IsNullOrEmpty(creature.id))
             {
-                // すでに生成済みのIDかチェック
                 if (spawnedCreatureIds.Contains(creature.id))
                 {
-                    Debug.Log($"生物ID: {creature.id} ({creature.name}) は既に生成済みのためスキップします。");
                     return;
                 }
 
-                // 新規IDなので記録する
                 spawnedCreatureIds.Add(creature.id);
-
-                // コンソールに詳細を表示
-                Debug.Log($"[新種発見] 名前: {creature.name} / 環境: {creature.environment} / 説明: {creature.description}");
-
-                // 球体オブジェクトを生成
+                Debug.Log("[新着イベント検知] 新規生物を生成します: " + creature.name);
                 SpawnCreatureSphere(creature);
             }
         }
         catch (System.Exception e)
         {
-            Debug.LogError("JSONの変換に失敗しました: " + e.Message);
+            Debug.LogError("[JSONパースエラー (Event)] " + e.Message + " / 対象JSON: " + jsonText);
         }
     }
 
     // 球体オブジェクトを生成してパラメータを反映するメソッド
     void SpawnCreatureSphere(CreatureData creature)
     {
-        // プリミティブな球体を生成
         GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         
-        // 画面が重ならないようにランダムな位置に配置（または好みの座標に調整してください）
         sphere.transform.position = new Vector3(Random.Range(-5f, 5f), 1f, Random.Range(-5f, 5f));
-        
-        // 生成したオブジェクトの名前を生体名に変更
-        sphere.name = $"Creature_{creature.name}_{creature.id}";
+        sphere.name = "Creature_" + creature.name + "_" + creature.id;
 
-        // 必要に応じてマテリアルや色を変更する処理をここに記述できます
-        // 例: 生物の環境に合わせて色を変えるなど
         Renderer renderer = sphere.GetComponent<Renderer>();
         if (renderer != null)
         {
@@ -170,6 +209,23 @@ public class UnityApiPoller : MonoBehaviour
             else if (creature.environment == "land") renderer.material.color = Color.yellow;
         }
 
-        Debug.Log($"球体オブジェクトを生成しました: {sphere.name}");
+        Debug.Log("球体オブジェクトを生成しました: " + sphere.name);
+    }
+}
+
+// Unity標準の JsonUtility で配列（JSON Array）をパースするためのヘルパー
+public static class JsonHelper
+{
+    public static T[] FromJson<T>(string json)
+    {
+        string newJson = "{\"array\":" + json + "}";
+        Wrapper<T> wrapper = JsonUtility.FromJson<Wrapper<T>>(newJson);
+        return wrapper.array;
+    }
+
+    [System.Serializable]
+    class Wrapper<T>
+    {
+        public T[] array;
     }
 }

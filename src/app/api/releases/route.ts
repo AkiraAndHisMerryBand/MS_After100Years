@@ -47,7 +47,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-<<<<<<< HEAD
     const { creature_id, name } = body as Record<string, unknown>;
 
     // UUIDの形式
@@ -55,15 +54,6 @@ export async function POST(request: NextRequest) {
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
     // ④ 生物IDの検証
-=======
-    const { creature_id, name } =
-      body as Record<string, unknown>;
-
-    // ② 生物IDの検証
-    const uuidPattern =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
->>>>>>> feature/backend
     if (
       typeof creature_id !== "string" ||
       !uuidPattern.test(creature_id)
@@ -95,7 +85,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-<<<<<<< HEAD
     // 暫定: 端末認証が実装されるまでは、開発環境で明示設定した端末だけ使う。
     // リクエスト本文や生物の所有者から端末を決めない。
     const deviceId = process.env.NODE_ENV === "development"
@@ -103,10 +92,7 @@ export async function POST(request: NextRequest) {
       : undefined;
 
     if (!deviceId || deviceId.length > 100) {
-      return NextResponse.json(
-        { error: "放出には端末認証が必要です" },
-        { status: 403 }
-      );
+      return errorResponse("DEVICE_AUTH_REQUIRED", "放出には端末認証が必要です", 403);
     }
 
     const { data: creature, error: creatureError } = await supabase
@@ -117,17 +103,11 @@ export async function POST(request: NextRequest) {
 
     if (creatureError) {
       console.error("放出生物の取得エラー:", creatureError);
-      return NextResponse.json(
-        { error: "放出に必要な生物情報を取得できませんでした" },
-        { status: 500 }
-      );
+      return errorResponse("RELEASE_FAILED", "放出に必要な生物情報を取得できませんでした", 500);
     }
 
     if (!creature?.generation_job_id) {
-      return NextResponse.json(
-        { error: "指定された生物または生成ジョブが存在しません" },
-        { status: 404 }
-      );
+      return errorResponse("CREATURE_NOT_FOUND", "指定された生物または生成ジョブが存在しません", 404);
     }
 
     const { data: job, error: jobError } = await supabase
@@ -138,17 +118,11 @@ export async function POST(request: NextRequest) {
 
     if (jobError) {
       console.error("放出ジョブの取得エラー:", jobError);
-      return NextResponse.json(
-        { error: "放出に必要な体験情報を取得できませんでした" },
-        { status: 500 }
-      );
+      return errorResponse("RELEASE_FAILED", "放出に必要な体験情報を取得できませんでした", 500);
     }
 
     if (!job?.experience_id) {
-      return NextResponse.json(
-        { error: "指定された体験が存在しません" },
-        { status: 404 }
-      );
+      return errorResponse("EXPERIENCE_NOT_FOUND", "指定された体験が存在しません", 404);
     }
 
     // 4引数版RPCが端末・体験・生物の紐づきを照合する。
@@ -159,77 +133,6 @@ export async function POST(request: NextRequest) {
         p_device_id: deviceId,
         p_experience_id: job.experience_id,
         p_creature_id: creature_id,
-=======
-    // ④ 生物IDから生成ジョブIDを取得
-    const { data: creature, error: creatureError } =
-      await supabase
-        .from("creatures")
-        .select("id, generation_job_id")
-        .eq("id", creature_id)
-        .maybeSingle();
-
-    if (creatureError) {
-      throw creatureError;
-    }
-
-    if (!creature) {
-      return errorResponse(
-        "CREATURE_NOT_FOUND",
-        "指定された生物が存在しません",
-        404
-      );
-    }
-
-    // ⑤ 生成ジョブIDから体験IDを取得
-    const { data: job, error: jobError } =
-      await supabase
-        .from("generation_jobs")
-        .select("id, experience_id")
-        .eq("id", creature.generation_job_id)
-        .maybeSingle();
-
-    if (jobError) {
-      throw jobError;
-    }
-
-    if (!job) {
-      return errorResponse(
-        "GENERATION_JOB_NOT_FOUND",
-        "生成ジョブが存在しません",
-        404
-      );
-    }
-
-    // ⑥ 体験IDから端末IDを取得
-    const { data: experience, error: experienceError } =
-      await supabase
-        .from("experiences")
-        .select("id, device_id")
-        .eq("id", job.experience_id)
-        .maybeSingle();
-
-    if (experienceError) {
-      throw experienceError;
-    }
-
-    if (!experience) {
-      return errorResponse(
-        "EXPERIENCE_NOT_FOUND",
-        "指定された体験が存在しません",
-        404
-      );
-    }
-
-    // ⑦ PostgreSQL関数を実行
-    // 放出・展示登録・イベント発行・体験終了を
-    // 同一トランザクションで処理する
-    const { data, error } = await supabase.rpc(
-      "release_creature",
-      {
-        p_device_id: experience.device_id,
-        p_experience_id: experience.id,
-        p_creature_id: creature.id,
->>>>>>> feature/backend
         p_name: trimmedName,
       }
     );
@@ -317,7 +220,7 @@ export async function POST(request: NextRequest) {
     if (
       !data ||
       typeof data.already_released !== "boolean" ||
-      data.creature_id !== creature.id
+      data.creature_id !== creature_id
     ) {
       console.error("放出RPCの戻り値が不正です:", data);
 
