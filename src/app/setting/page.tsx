@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useState, useRef } from "react";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import styles from "./setting.module.css";
@@ -9,6 +9,7 @@ import type { CSSProperties } from "react";
 import type { Parameters } from "@/lib/types";
 import { environmentStyles, defaultValues, parameters } from "@/lib/constants";
 import { getEnvironment } from "@/lib/params";
+import { createGenerationJob } from "@/lib/api";
 
 
 function SettingContent() {
@@ -17,6 +18,12 @@ function SettingContent() {
 
   const environment = getEnvironment(searchParams);
 
+  // TOP画面から渡された体験IDを取得
+  const experienceId = searchParams.get("experience_id");
+
+  // APIの重複実行を防止
+  const isSubmitting = useRef(false);
+
   // 選択した環境のデザイン情報
   const style = environmentStyles[environment];
 
@@ -24,17 +31,45 @@ function SettingContent() {
   const [values, setValues] = useState<Parameters>(defaultValues);
 
   // 進化するボタン
-  const handleEvolve = () => {
-    const query = new URLSearchParams({
-      environment: environment,
-      temperature: String(values.temperature),
-      space: String(values.space),
-      brightness: String(values.brightness),
-      food: String(values.food),
-      predators: String(values.predators),
-    });
+  const handleEvolve = async () => {
+    // APIの重複実行を防止
+    if (isSubmitting.current) return;
 
-    router.push(`/loading?${query.toString()}`);
+    // 体験IDが存在するか確認
+    if (!experienceId) {
+      console.error("体験IDが取得できませんでした");
+      router.push("/error");
+      return;
+    }
+
+    isSubmitting.current = true;
+
+    try {
+      // 体験IDとパラメータを送信してジョブIDを取得
+      const job = await createGenerationJob(experienceId, values);
+
+      // LOADING画面に必要な情報を渡す
+      const query = new URLSearchParams({
+        environment: environment,
+        experience_id: experienceId,
+        job_id: job.id,
+        temperature: String(values.temperature),
+        space: String(values.space),
+        brightness: String(values.brightness),
+        food: String(values.food),
+        predators: String(values.predators),
+      });
+
+      router.push(`/loading?${query.toString()}`);
+
+    } catch (error) {
+      console.error("生成開始エラー:", error);
+      isSubmitting.current = false;
+
+      router.push(
+        `/error?experience_id=${encodeURIComponent(experienceId)}`
+      );
+    }
   };
 
   // 戻るボタン

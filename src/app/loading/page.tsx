@@ -1,14 +1,14 @@
 
 "use client";
 
-import { Suspense, useEffect, useRef } from "react";
+import { Suspense, useEffect } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import Image from "next/image";
 import styles from "./loading.module.css";
 
 import { environmentStyles } from "@/lib/constants";
-import { getEnvironment, getParameters } from "@/lib/params";
-import { createCreature } from "@/lib/api";
+import { getEnvironment } from "@/lib/params";
+import { getGenerationJob } from "@/lib/api";
 
 
 function LoadingContent(){
@@ -16,58 +16,87 @@ function LoadingContent(){
   const router = useRouter();
 
   const queryString = searchParams.toString();
-  const requestStarted = useRef(false);
 
   const environment = getEnvironment(searchParams);
+
+  // SETTING画面から渡されたIDを取得
+  const experienceId = searchParams.get("experience_id");
+  const jobId = searchParams.get("job_id");
 
   // 環境ごとの表示情報を取得
   const data = environmentStyles[environment];
 
   useEffect(() => {
-    if (requestStarted.current) return;
-    requestStarted.current = true;
+    // 画面を離れたかどうかを管理
+    let cancelled = false;
 
-    // 指定した時間だけ待つ
-    const wait = (ms: number) => {
-      return new Promise<void>((resolve) => {
-        setTimeout(resolve, ms);
-      });
+    // 次回のPollingを管理
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    // エラー画面へ遷移する
+    const moveToError = () => {
+      const query = new URLSearchParams(queryString);
+      router.replace(`/error?${query.toString()}`);
     };
 
-    const sendData = async () => {
-      const startTime = Date.now();
+    // 必要なIDが存在するか確認
+    if (!experienceId || !jobId) {
+      console.error("体験IDまたはジョブIDが取得できませんでした");
+      moveToError();
+      return;
+    }
+
+    // 生成状況を確認する
+    const pollGenerationJob = async () => {
+      if (cancelled) return;
 
       try {
-        const params = new URLSearchParams(queryString);
+        // 生成状況取得APIを実行
+        const job = await getGenerationJob(jobId);
 
-        const values = getParameters(params);
+        // 通信中に画面を離れた場合は処理を終了
+        if (cancelled) return;
 
-        // バックエンドに設定データを送信して結果を受け取る
-        const result = await createCreature(environment, values);
+        console.log("現在の生成状況:", job.status);
 
-        // 結果画面で利用できるように保存
-        sessionStorage.setItem(
-          "creatureTestResult",
-          JSON.stringify(result)
-        );
+        // 画像が利用可能になった場合
+        if (job.creature_id && job.image_asset_id) {
+          const query = new URLSearchParams(queryString);
 
-        // loading画面を最低3秒間表示
-        const elapsedTime = Date.now() - startTime;
+          query.set("creature_id", job.creature_id);
+          query.set("image_asset_id", job.image_asset_id);
 
-        if (elapsedTime < 3000) {
-          await wait(3000 - elapsedTime);
+          // RESULT画面へ遷移
+          router.replace(`/result?${query.toString()}`);
+          return;
         }
 
-        // 通信完了後に結果画面へ移動
-        router.push(`/result?${queryString}`);
-      } catch (err) {
-        console.error("バックエンド通信エラー:", err);
-        router.push(`/error?environment=${environment}`);
+        // 生成に失敗した場合
+        if (job.status === "FAILED") {
+          throw new Error("生物の生成に失敗しました");
+        }
+
+        // 5秒後に再度生成状況を確認
+        timer = setTimeout(pollGenerationJob, 5000);
+
+      } catch (error) {
+        if (cancelled) return;
+
+        console.error("生成状況取得エラー:", error);
+        moveToError();
       }
     };
 
-    void sendData();
-  }, [environment, queryString, router]);
+    // 最初の生成状況確認を実行
+    void pollGenerationJob();
+
+    // 画面を離れた場合にPollingを停止
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+
+  }, [experienceId, jobId, queryString, router]);
 
 
   return (
