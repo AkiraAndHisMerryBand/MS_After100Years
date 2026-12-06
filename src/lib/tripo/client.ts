@@ -8,12 +8,13 @@ export class TripoError extends Error {
   readonly apiCode?: number;
   readonly retryAfterMs?: number;
   readonly taskId?: string;
+  readonly creditsConsumed?: number;
 
   constructor(
     message: string,
     httpStatus?: number,
     apiCode?: number,
-    details: { retryAfterMs?: number; taskId?: string } = {},
+    details: { retryAfterMs?: number; taskId?: string; creditsConsumed?: number } = {},
   ) {
     super(message);
     this.name = "TripoError";
@@ -21,6 +22,7 @@ export class TripoError extends Error {
     this.apiCode = apiCode;
     this.retryAfterMs = details.retryAfterMs;
     this.taskId = details.taskId;
+    this.creditsConsumed = details.creditsConsumed;
   }
 }
 

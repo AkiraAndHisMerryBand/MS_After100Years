@@ -7,6 +7,7 @@ export type GeneratedAsset = {
   contentType: string;
   /** Internal provider metadata. Do not include in public client responses by default. */
   tripoTaskId?: string;
+  tripoCreditsConsumed?: number;
 };
 export interface GenerationProvider {
   generateImage(input: GenerationInput): Promise<GeneratedAsset>;

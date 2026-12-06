@@ -5,7 +5,10 @@ import { createServer, type IncomingMessage } from "node:http";
 import * as nodeModule from "node:module";
 import { test } from "node:test";
 import { performance } from "node:perf_hooks";
-import type { GenerationInput } from "../src/lib/ai/types";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { GeneratedAsset, GenerationInput, GenerationProvider } from "../src/lib/ai/types";
 
 type Resolve = (specifier: string, context: { parentURL?: string }) => { url: string };
 const { registerHooks } = nodeModule as typeof nodeModule & {
@@ -24,6 +27,7 @@ const hooks = registerHooks({
 });
 
 const { createTripoProvider } = await import("../src/lib/ai/real");
+const { TripoError } = await import("../src/lib/tripo/client");
 const { getGenerationProvider } = await import("../src/lib/ai/provider");
 const { generateCreature } = await import("../src/lib/ai/generate");
 const { mockProvider } = await import("../src/lib/ai/mock");
@@ -34,13 +38,88 @@ const input: GenerationInput = {
   parameters: { temperature: 3, space: 6, brightness: 2, food: 8, predators: 9 },
 };
 
+const imageExtensions: Record<string, string> = {
+  "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+};
+
+type SmokeStage = {
+  taskId: string | null;
+  elapsedMs: number;
+  creditsConsumed: number | null;
+  asset?: { file: string; contentType: string; bytes: number };
+  error?: { httpStatus: number | null; apiCode: number | null };
+};
+
+/** Shared by the local HTTP fixture and the opt-in paid run. */
+async function recordSmoke(
+  provider: GenerationProvider,
+  directory: string,
+  generationInput: GenerationInput,
+) {
+  const startedAt = new Date().toISOString();
+  const start = performance.now();
+  const stages: { image: SmokeStage | null; model: SmokeStage | null } = { image: null, model: null };
+  const measured = async (stage: keyof typeof stages, run: () => Promise<GeneratedAsset>) => {
+    const stageStart = performance.now();
+    try {
+      const asset = await run();
+      stages[stage] = {
+        taskId: asset.tripoTaskId ?? null,
+        elapsedMs: Math.round(performance.now() - stageStart),
+        creditsConsumed: asset.tripoCreditsConsumed ?? null,
+      };
+      return asset;
+    } catch (error) {
+      const tripo = error instanceof TripoError ? error : undefined;
+      stages[stage] = {
+        taskId: tripo?.taskId ?? null,
+        elapsedMs: Math.round(performance.now() - stageStart),
+        creditsConsumed: tripo?.creditsConsumed ?? null,
+        error: { httpStatus: tripo?.httpStatus ?? null, apiCode: tripo?.apiCode ?? null },
+      };
+      throw error;
+    }
+  };
+  const save = async (stage: keyof typeof stages, asset: GeneratedAsset, file: string) => {
+    const record = stages[stage];
+    assert(record);
+    await writeFile(join(directory, file), asset.bytes, { flag: "wx" });
+    record.asset = { file, contentType: asset.contentType, bytes: asset.bytes.length };
+  };
+
+  let status: "FAILED" | "COMPLETED" | "FALLBACK_2D" = "FAILED";
+  try {
+    const result = await generateCreature({
+      generateImage: input => measured("image", () => provider.generateImage(input)),
+      generateModel: image => measured("model", () => provider.generateModel(image)),
+    }, generationInput, async image => {
+      const extension = imageExtensions[image.contentType];
+      assert(extension, "Unexpected image format");
+      await save("image", image, `image.${extension}`);
+    });
+    if (result.status === "COMPLETED") await save("model", result.model, "model.glb");
+    status = result.status;
+  } finally {
+    const imageCredits = stages.image?.creditsConsumed ?? null;
+    const modelCredits = stages.model?.creditsConsumed ?? null;
+    await writeFile(join(directory, "report.json"), JSON.stringify({
+      startedAt, input: generationInput, status, elapsedMs: Math.round(performance.now() - start),
+      ...stages,
+      totalCreditsConsumed: imageCredits !== null && modelCredits !== null
+        ? Math.round((imageCredits + modelCredits) * 100) / 100
+        : null,
+    }, null, 2) + "\n", { flag: "wx" });
+  }
+  return status;
+}
+
 async function readBody(request: IncomingMessage) {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-test("Tripo v3 HTTP contract without credentials or credits", async () => {
+test("Tripo v3 HTTP contract without credentials or credits", async t => {
   const png = (await mockProvider.generateImage(input)).bytes;
   const glb = (await mockProvider.generateModel({ bytes: png, contentType: "image/png" })).bytes;
   type Scenario = "success" | "bad_image" | "untrusted_image" | "model_failed" | "model_invalid" |
@@ -86,6 +165,7 @@ test("Tripo v3 HTTP contract without credentials or credits", async () => {
           }
           return ok({
             task_id: "image-id",
+            credits_consumed: 5.25,
             status: scenario === "image_timeout" || imagePolls === 1 ? "running" : "success",
             output: {
               generated_image_url: scenario === "untrusted_image"
@@ -108,7 +188,8 @@ test("Tripo v3 HTTP contract without credentials or credits", async () => {
           modelPolls++;
           return ok({
             task_id: "model-id",
-            status: scenario === "model_failed" ? "failed" : modelPolls === 1 ? "queued" : "success",
+            credits_consumed: scenario === "model_failed" ? (modelPolls === 1 ? 0 : undefined) : 20.5,
+            status: modelPolls === 1 ? "queued" : scenario === "model_failed" ? "failed" : "success",
             output: { model_url: "https://cdn.tripo3d.ai/assets/model" },
             error_code: scenario === "model_failed" ? 999 : undefined,
           });
@@ -143,10 +224,13 @@ test("Tripo v3 HTTP contract without credentials or credits", async () => {
     });
     assert.throws(() => createTripoProvider({ apiKey: " " }), /TRIPO_API_KEY/);
     await assert.rejects(provider.generateModel({ bytes: png, contentType: "image/png" }), /image task/);
-    const run = (value: Scenario) => {
+    const reset = (value: Scenario) => {
       scenario = value;
       imagePolls = modelPolls = createCount = 0;
       imagePublished = false;
+    };
+    const run = (value: Scenario) => {
+      reset(value);
       return generateCreature(provider, input, async asset => {
         assert.equal(asset.contentType, "image/png");
         assert.deepEqual(asset.bytes, png);
@@ -167,6 +251,62 @@ test("Tripo v3 HTTP contract without credentials or credits", async () => {
     assert.deepEqual(failed.image.bytes, png);
     assert.match(String(failed.modelError), /task ended: failed/);
     assert.equal(createCount, 2);
+
+    await t.test("smoke artifacts and credit records from the local HTTP fixture", async () => {
+      for (const mode of ["success", "model_failed"] as const) {
+        reset(mode);
+        const directory = await mkdtemp(join(tmpdir(), "tripo-smoke-test-"));
+        try {
+          const result = await recordSmoke({
+            generateImage: input => provider.generateImage(input),
+            generateModel: async image => {
+              assert.deepEqual(await readFile(join(directory, "image.png")), png);
+              imagePublished = true;
+              return provider.generateModel(image);
+            },
+          }, directory, input);
+          const report = JSON.parse(await readFile(join(directory, "report.json"), "utf8"));
+          assert.equal(report.status, result);
+          assert.equal(report.image.taskId, "image-id");
+          assert.equal(report.image.creditsConsumed, 5.25);
+          assert.equal(report.image.asset.bytes, png.length);
+          assert.equal(report.model.taskId, "model-id");
+          assert(report.elapsedMs >= report.image.elapsedMs + report.model.elapsedMs - 1);
+          assert.equal(createCount, 2);
+          if (mode === "success") {
+            assert.equal(result, "COMPLETED");
+            assert.equal(report.model.creditsConsumed, 20.5);
+            assert.equal(report.totalCreditsConsumed, 25.75);
+            assert.deepEqual(await readFile(join(directory, "model.glb")), glb);
+          } else {
+            assert.equal(result, "FALLBACK_2D");
+            assert.equal(report.model.creditsConsumed, null);
+            assert.equal(report.totalCreditsConsumed, null);
+            assert.equal(report.model.error.apiCode, 999);
+            await assert.rejects(readFile(join(directory, "model.glb")), { code: "ENOENT" });
+          }
+        } finally {
+          await rm(directory, { recursive: true, force: true });
+        }
+      }
+    });
+
+    await t.test("image persistence failure never starts the 3D task", async () => {
+      reset("success");
+      const directory = await mkdtemp(join(tmpdir(), "tripo-smoke-test-"));
+      try {
+        await writeFile(join(directory, "image.png"), "existing file");
+        await assert.rejects(recordSmoke(provider, directory, input), { code: "EEXIST" });
+        assert.equal(await readFile(join(directory, "image.png"), "utf8"), "existing file");
+        const report = JSON.parse(await readFile(join(directory, "report.json"), "utf8"));
+        assert.equal(report.status, "FAILED");
+        assert.equal(report.image.taskId, "image-id");
+        assert.equal(report.model, null);
+        assert.equal(createCount, 1);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
 
     const invalid = await run("model_invalid");
     assert.equal(invalid.status, "FALLBACK_2D");
@@ -244,14 +384,13 @@ test("live Tripo: generate one creature (uses credits)", {
     apiKey, assetHosts: process.env.TRIPO_ASSET_HOSTS?.split(","),
   });
 
-  const start = performance.now();
-  let imageReadyAt = start;
-  const result = await generateCreature(provider, input, image => {
-    imageReadyAt = performance.now();
-    t.diagnostic(`image: ${image.contentType}, ${image.bytes.length} bytes, ${Math.round(imageReadyAt - start)} ms`);
-  });
-  if (result.status !== "COMPLETED") {
-    throw new Error("Live smoke produced only a 2D asset", { cause: result.modelError });
+  const directory = await mkdtemp(join(tmpdir(), "tripo-smoke-"));
+  t.diagnostic(`Artifacts and report: ${directory}`);
+  let status;
+  try {
+    status = await recordSmoke(provider, directory, input);
+  } catch {
+    throw new Error(`Live smoke failed; inspect ${join(directory, "report.json")}`);
   }
-  t.diagnostic(`model: ${result.model.bytes.length} bytes, ${Math.round(performance.now() - imageReadyAt)} ms after image`);
+  assert.equal(status, "COMPLETED", "Live smoke produced only a 2D asset");
 });
