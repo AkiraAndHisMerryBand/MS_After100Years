@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, wrongDevice } from "@/lib/deviceAuth";
 import { generationQueue } from "@/lib/generation/queue";
 import { processGenerationJob } from "@/lib/generation/worker";
 import type { GenerationJob } from "@/lib/generation/types";
@@ -16,6 +17,8 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const device = await authenticateDevice(request);
+    if (typeof device !== "string") return device;
     const body = await request.json();
 
     const experienceId = body?.experience_id;
@@ -86,7 +89,7 @@ export async function POST(request: NextRequest) {
     const { data: experience, error: experienceError } =
       await supabase
         .from("experiences")
-        .select("id, status")
+        .select("id, device_id, status")
         .eq("id", experienceId)
         .maybeSingle();
 
@@ -108,6 +111,8 @@ export async function POST(request: NextRequest) {
     }
 
     // 終了済みの体験を拒否
+    if (experience.device_id !== device) return wrongDevice();
+
     if (experience.status !== "active") {
       return NextResponse.json(
         { error: "体験が進行中ではありません" },

@@ -1,14 +1,17 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, verifyCreatureOwner } from "@/lib/deviceAuth";
 import { readCreatureAsset } from "@/lib/assetStorage";
 
 export const runtime = "nodejs";
 
 export async function GET(
-  request: Request,
+  request: NextRequest,
   { params }: { params: Promise<{ creatureId: string }> }
 ) {
   try {
+    const device = await authenticateDevice(request);
+    if (typeof device !== "string") return device;
     const { creatureId } = await params;
 
     // 生物IDのバリデーション
@@ -21,6 +24,9 @@ export async function GET(
         { status: 400 }
       );
     }
+
+    const ownerError = await verifyCreatureOwner(creatureId, device);
+    if (ownerError) return ownerError;
 
     // DBから画像情報を取得
     const { data, error } = await supabase

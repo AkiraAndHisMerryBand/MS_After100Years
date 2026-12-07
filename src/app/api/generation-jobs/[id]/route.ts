@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, verifyExperienceOwner } from "@/lib/deviceAuth";
 
 // 使用可能な生成ステータス
 const allowedStatuses = [
@@ -37,6 +38,8 @@ export async function PATCH(
   }
 
   try {
+    const device = await authenticateDevice(request);
+    if (typeof device !== "string") return device;
     const { id } = await context.params;
 
     const uuidPattern =
@@ -116,6 +119,9 @@ export async function PATCH(
         { status: 404 }
       );
     }
+
+    const ownerError = await verifyExperienceOwner(job.experience_id, device);
+    if (ownerError) return ownerError;
 
     // 終了済みジョブの変更を防止
     if (terminalStatuses.includes(job.status)) {

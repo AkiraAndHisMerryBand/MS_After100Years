@@ -1,11 +1,14 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, verifyCreatureOwner } from "@/lib/deviceAuth";
 
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const device = await authenticateDevice(request);
+  if (typeof device !== "string") return device;
   const { id } = await context.params;
 
   // UUID形式の確認
@@ -19,11 +22,14 @@ export async function GET(
     );
   }
 
+  const ownerError = await verifyCreatureOwner(id, device);
+  if (ownerError) return ownerError;
+
   // Supabaseから生物データを取得
   const { data, error } = await supabase
     .from("creatures")
     .select(
-      "id, experience_id, name, environment, parameters, features, description, created_at"
+      "id, generation_job_id, name, environment, parameters, features, description, created_at"
     )
     .eq("id", id)
     .maybeSingle();

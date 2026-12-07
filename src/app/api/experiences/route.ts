@@ -1,102 +1,42 @@
 import { NextRequest, NextResponse } from "next/server";
+import { authenticateDevice } from "@/lib/deviceAuth";
+import { findActiveExperience } from "@/lib/deviceExperiences";
 import { supabase } from "@/lib/supabase";
 
 export async function POST(request: NextRequest) {
-  try {
-    const body = await request.json();
-    const deviceId = body?.device_id;
-    const environment = body?.environment;
+  const device = await authenticateDevice(request);
+  if (typeof device !== "string") return device;
 
-    // 端末IDのバリデーション
-    if (
-      typeof deviceId !== "string" ||
-      deviceId.trim().length === 0 ||
-      deviceId.length > 100
-    ) {
-      return NextResponse.json(
-        { error: "device_idが不正です" },
-        { status: 400 }
-      );
-    }
-
-    // 環境のバリデーション
-    if (
-      environment !== "land" &&
-      environment !== "ocean" &&
-      environment !== "cave"
-    ) {
-      return NextResponse.json(
-        { error: "environmentが不正です" },
-        { status: 400 }
-      );
-    }
-
-    // 登録済み端末か確認
-    const { data: device, error: deviceError } = await supabase
-      .from("devices")
-      .select("id, is_enabled")
-      .eq("id", deviceId)
-      .maybeSingle();
-
-    if (deviceError) {
-      console.error("端末取得エラー:", deviceError);
-
-      return NextResponse.json(
-        { error: "端末情報の取得に失敗しました" },
-        { status: 500 }
-      );
-    }
-
-    // 未登録または無効化された端末を拒否
-    if (!device || !device.is_enabled) {
-      return NextResponse.json(
-        { error: "利用できない端末です" },
-        { status: 403 }
-      );
-    }
-
-    // 体験を開始
-    const { data, error } = await supabase
-      .from("experiences")
-      .insert({
-        device_id: deviceId,
-        environment: environment,
-        status: "active",
-      })
-      .select()
-      .single();
-
-    if (error) {
-      // 同一端末で進行中の体験が存在する場合
-      if (error.code === "23505") {
-        return NextResponse.json(
-          { error: "進行中の体験が既に存在します" },
-          { status: 409 }
-        );
-      }
-
-      console.error("体験開始エラー:", error);
-
-      return NextResponse.json(
-        { error: "体験の開始に失敗しました" },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json(
-      {
-        message: "体験開始成功",
-        experience: data,
-      },
-      { status: 201 }
-    );
-
-  } catch (error) {
-    console.error("体験開始処理エラー:", error);
-
-    return NextResponse.json(
-      { error: "リクエストの処理に失敗しました" },
-      { status: error instanceof SyntaxError ? 400 : 500 }
-    );
+  const body = await request.json().catch(() => null);
+  const environment = body?.environment;
+  if (environment !== "land" && environment !== "ocean" && environment !== "cave") {
+    return NextResponse.json({ error: "environmentが不正です" }, { status: 400 });
   }
+
+  // Ignore any legacy client-supplied device_id. Authenticated identity is authoritative.
+  const conflict = () => NextResponse.json({ error: "別の環境で進行中の体験があります" }, { status: 409 });
+  type Experience = NonNullable<Awaited<ReturnType<typeof findActiveExperience>>["data"]>;
+  function respond(experience: Experience, status: number) {
+    return NextResponse.json({ success: true, data: experience, error: null, experience },
+      { status, headers: { "Cache-Control": "no-store" } });
+  }
+
+  const existing = await findActiveExperience(device);
+  if (existing.error) {
+    return NextResponse.json({ error: "進行中の体験を確認できませんでした" }, { status: 500 });
+  }
+  if (existing.data) return existing.data.environment === environment ? respond(existing.data, 200) : conflict();
+
+  const { data, error } = await supabase.from("experiences")
+    .insert({ device_id: device, environment, status: "active" })
+    .select("id, device_id, environment, status, started_at, ended_at").single();
+
+  if (error?.code === "23505") {
+    // The DB's partial unique index serializes concurrent starts for this tablet.
+    const winner = await findActiveExperience(device);
+    if (winner.error) return NextResponse.json({ error: "進行中の体験を確認できませんでした" }, { status: 500 });
+    return winner.data && winner.data.environment === environment ? respond(winner.data, 200) : conflict();
+  }
+  if (error || !data) return NextResponse.json({ error: "体験の開始に失敗しました" }, { status: 500 });
+  return respond(data, 201);
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, verifyExperienceOwner } from "@/lib/deviceAuth";
 
 // 共通エラーレスポンス
 function errorResponse(
@@ -85,15 +86,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 暫定: 端末認証が実装されるまでは、開発環境で明示設定した端末だけ使う。
-    // リクエスト本文や生物の所有者から端末を決めない。
-    const deviceId = process.env.NODE_ENV === "development"
-      ? process.env.RELEASE_DEV_DEVICE_ID?.trim()
-      : undefined;
-
-    if (!deviceId || deviceId.length > 100) {
-      return errorResponse("DEVICE_AUTH_REQUIRED", "放出には端末認証が必要です", 403);
-    }
+    const deviceId = await authenticateDevice(request);
+    if (typeof deviceId !== "string") return deviceId;
 
     const { data: creature, error: creatureError } = await supabase
       .from("creatures")
@@ -125,8 +119,10 @@ export async function POST(request: NextRequest) {
       return errorResponse("EXPERIENCE_NOT_FOUND", "指定された体験が存在しません", 404);
     }
 
-    // 4引数版RPCが端末・体験・生物の紐づきを照合する。
+    const ownerError = await verifyExperienceOwner(job.experience_id, deviceId);
+    if (ownerError) return ownerError;
 
+    // 4引数版RPCでも端末・体験・生物の紐づきを照合する。
     const { data, error } = await supabase.rpc(
       "release_creature",
       {

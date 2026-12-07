@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, wrongDevice } from "@/lib/deviceAuth";
 import { saveCreatureAsset } from "@/lib/assetStorage";
 import { readFile } from "node:fs/promises";
 
@@ -7,6 +8,8 @@ export const runtime = "nodejs";
 
 export async function POST(request: NextRequest) {
   try {
+    const device = await authenticateDevice(request);
+    if (typeof device !== "string") return device;
     const body = await request.json();
 
     // リクエストデータの確認
@@ -78,7 +81,7 @@ export async function POST(request: NextRequest) {
     const { data: experience, error: experienceError } =
       await supabase
         .from("experiences")
-        .select("id, status, environment")
+        .select("id, device_id, status, environment")
         .eq("id", experience_id)
         .maybeSingle();
 
@@ -97,6 +100,8 @@ export async function POST(request: NextRequest) {
         { status: 404 }
       );
     }
+
+    if (experience.device_id !== device) return wrongDevice();
 
     if (experience.status !== "active") {
       return NextResponse.json(

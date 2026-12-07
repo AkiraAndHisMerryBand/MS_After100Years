@@ -1,11 +1,14 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { authenticateDevice, verifyExperienceOwner } from "@/lib/deviceAuth";
 
 export async function PATCH(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const device = await authenticateDevice(request);
+  if (typeof device !== "string") return device;
   const { id } = await context.params;
 
   // UUID形式のチェック
@@ -19,13 +22,17 @@ export async function PATCH(
     );
   }
 
+  const ownerError = await verifyExperienceOwner(id, device);
+  if (ownerError) return ownerError;
+
   const { data, error } = await supabase
     .from("experiences")
     .update({
-      status: "completed",
+      status: "aborted",
       ended_at: new Date().toISOString(),
     })
     .eq("id", id)
+    .eq("device_id", device)
     .eq("status", "active")
     .select()
     .maybeSingle();
