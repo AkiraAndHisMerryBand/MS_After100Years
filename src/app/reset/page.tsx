@@ -16,6 +16,7 @@ import {
 
 import type { ReleaseData } from "@/lib/types";
 import { environmentStyles, parameters } from "@/lib/constants";
+import { clearExperienceSession } from "@/lib/experienceSession";
 
 
 export default function ResetPage() {
@@ -47,7 +48,7 @@ export default function ResetPage() {
     const theme = environmentStyles[environment];
 
     const handleReset = () => {
-        sessionStorage.removeItem("releasedCreature");
+        clearExperienceSession(sessionStorage);
         setShowModal(false);
         router.push("/");
     };
@@ -77,6 +78,7 @@ export default function ResetPage() {
                     {creature?.imageUrl ? (
                     <Image
                         src={creature.imageUrl}
+                        unoptimized
                         alt={creature.name || "生成された未来生物"}
                         width={210}
                         height={210}

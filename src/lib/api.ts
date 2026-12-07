@@ -4,38 +4,61 @@ import type {
     ApiResult,
     ReleaseResult,
 } from "./types";
+import type { CurrentExperience } from "./experienceSession";
 
-// テスト用の端末ID
-// 将来的に端末認証で取得するIDへ置き換える
-export const DEVICE_ID = "tablet-01";
+export class ApiRequestError extends Error {
+    readonly status: number;
 
-// 体験を開始する
-export const createExperience = async (
-    deviceId: string,
-    environment: Environment
-): Promise<string> => {
-    const response = await fetch("/api/experiences", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-            device_id: deviceId,
-            environment: environment,
-        }),
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-        throw new Error(
-            result.error ||
-            `体験開始に失敗しました（${response.status}）`
-        );
+    constructor(status: number, message: string) {
+        super(message);
+        this.name = "ApiRequestError";
+        this.status = status;
     }
+}
 
-    return result.experience.id;
+async function requestApi<T>(path: string, fallback: string, init?: RequestInit) {
+    const response = await fetch(path, {
+        ...init, credentials: "same-origin", cache: "no-store",
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result === null || result.success === false) {
+        const message: unknown = typeof result?.error === "string" ? result.error : result?.error?.message;
+        throw new ApiRequestError(response.status,
+            typeof message === "string" ? message : `${fallback}（${response.status}）`);
+    }
+    return { result: result as T, status: response.status };
+}
+
+function postJson(body: object): RequestInit {
+    return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+
+export const registerDevice = async (token: string) =>
+    (await requestApi<{ data: { device_id: string } }>("/api/devices/register",
+        "端末の登録に失敗しました", postJson({ registration_token: token }))).result.data;
+
+export const getDevice = async () =>
+    (await requestApi<{ data: { device_id: string } }>("/api/devices/me", "端末を確認できませんでした")).result.data;
+
+export const getCurrentExperience = async () =>
+    (await requestApi<{ data: CurrentExperience | null }>("/api/experiences/current",
+        "進行中の体験を確認できませんでした")).result.data;
+
+export const createExperience = async (environment: Environment) => {
+    const { result, status } = await requestApi<{ data: CurrentExperience }>("/api/experiences",
+        "体験開始に失敗しました", postJson({ environment }));
+    return { experience: result.data, created: status === 201 };
 };
+
+export async function abortExperience(id: string) {
+    try {
+        await requestApi(`/api/experiences/${encodeURIComponent(id)}`, "体験を中断できませんでした", { method: "PATCH" });
+    } catch (error) {
+        if (!(error instanceof ApiRequestError) || error.status !== 404) throw error;
+        // The experience may already have been completed by a concurrent request.
+        if ((await getCurrentExperience())?.id === id) throw error;
+    }
+}
 
 // バックエンドに設定データを送信する
 export const createCreature = async (
@@ -53,24 +76,7 @@ export const createCreature = async (
         predators: values.predators,
     };
 
-    const response = await fetch("/api/creatures", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify(requestData),
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-        throw new Error(
-            result.error ||
-            `生物生成に失敗しました（${response.status}）`
-        );
-    }
-
-    return result;
+    return (await requestApi<ApiResult>("/api/creatures", "生物生成に失敗しました", postJson(requestData))).result;
 };
 
 // 生物を放出する
@@ -78,25 +84,6 @@ export const releaseCreature = async (
     creatureId: string,
     name: string
 ): Promise<ReleaseResult> => {
-    const response = await fetch("/api/releases", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-            creature_id: creatureId,
-            name: name.trim(),
-        }),
-    });
-
-    const result: ReleaseResult = await response.json();
-
-    if (!response.ok || !result.success) {
-        throw new Error(
-            result.error?.message ||
-            `生物の放出に失敗しました（${response.status}）`
-        );
-    }
-
-    return result;
+    return (await requestApi<ReleaseResult>("/api/releases", "生物の放出に失敗しました",
+        postJson({ creature_id: creatureId, name: name.trim() }))).result;
 };

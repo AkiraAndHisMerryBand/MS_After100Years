@@ -7,11 +7,8 @@ import styles from "./loading.module.css";
 
 import { environmentStyles } from "@/lib/constants";
 import { getEnvironment, getParameters } from "@/lib/params";
-import {
-  DEVICE_ID,
-  createExperience,
-  createCreature,
-} from "@/lib/api";
+import { ApiRequestError, createCreature, getCurrentExperience } from "@/lib/api";
+import { experienceDestination, saveExperienceResult, saveProgress } from "@/lib/experienceSession";
 
 function LoadingContent() {
   const searchParams = useSearchParams();
@@ -44,26 +41,24 @@ function LoadingContent() {
 
         const values = getParameters(params);
 
-        // 体験開始・体験IDの取得
-        const experienceId = await createExperience(
-          DEVICE_ID,
-          environment
-        );
+        const current = await getCurrentExperience();
+        if (!current || current.environment !== environment) {
+          router.replace("/");
+          return;
+        }
 
-        console.log("作成された体験ID:", experienceId);
-
-        // バックエンドに体験IDと環境データを送信
-        const result = await createCreature(
-          environment,
-          values,
-          experienceId
-        );
-
-        // 結果画面で利用できるように保存
-        sessionStorage.setItem(
-          "creatureTestResult",
-          JSON.stringify(result)
-        );
+        const destination = experienceDestination(sessionStorage, current);
+        if (!destination.startsWith("/setting?")) {
+          router.replace(destination);
+          return;
+        }
+        // Mark before POST. A reload with an uncertain result must not resubmit generation.
+        saveProgress(sessionStorage, { experienceId: current.id, stage: "submitted" });
+        const result = await createCreature(environment, values, current.id);
+        if (result.receiveData?.experience_id !== current.id || result.receiveData.environment !== current.environment) {
+          throw new Error("生成結果が現在の体験と一致しません");
+        }
+        saveExperienceResult(sessionStorage, result);
 
         // loading画面を最低3秒間表示
         const elapsedTime = Date.now() - startTime;
@@ -73,11 +68,11 @@ function LoadingContent() {
         }
 
         // 通信完了後に結果画面へ移動
-        router.push(`/result?${queryString}`);
+        router.replace("/result");
 
       } catch (err) {
-        console.error("バックエンド通信エラー:", err);
-        router.push(`/error?environment=${environment}`);
+        if (err instanceof ApiRequestError && err.status === 401) router.replace("/register");
+        else router.replace("/error");
       }
     };
 

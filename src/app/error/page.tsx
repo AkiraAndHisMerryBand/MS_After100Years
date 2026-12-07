@@ -2,6 +2,9 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { useRef, useState } from "react";
+import { abortExperience, ApiRequestError, getCurrentExperience } from "@/lib/api";
+import { clearExperienceSession } from "@/lib/experienceSession";
 import Image from "next/image";
 import styles from "./error.module.css";
 
@@ -9,13 +12,27 @@ import styles from "./error.module.css";
 export default function ErrorPage() {
   const router = useRouter();
 
-  // スタッフ用リセット
-  const handleReset = () => {
-    // 保存している生成結果を削除
-    sessionStorage.removeItem("creatureTestResult");
+  const lock = useRef(false);
+  const [resetting, setResetting] = useState(false);
+  const [error, setError] = useState("");
 
-    // 初期画面へ戻る
-    router.replace("/");
+  // Clear the active experience only on an explicit reset.
+  const handleReset = async () => {
+    if (lock.current) return;
+    lock.current = true;
+    setResetting(true);
+    setError("");
+    try {
+      const current = await getCurrentExperience();
+      if (current) await abortExperience(current.id);
+      clearExperienceSession(sessionStorage);
+      router.replace("/");
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 401) router.replace("/register");
+      else setError(cause instanceof Error ? cause.message : "体験をリセットできませんでした");
+      lock.current = false;
+      setResetting(false);
+    }
   };
 
   return (
@@ -45,11 +62,11 @@ export default function ErrorPage() {
         </div>
 
         <h2 className={styles.errorTitle}>
-          生物の生成に失敗しました
+          体験を続けられませんでした
         </h2>
 
         <p className={styles.errorMessage}>
-          申し訳ありません。画像を生成できませんでした。
+          生成結果が確認できないため、自動で再送していません。
           <br />
           スタッフにお知らせ下さい。
         </p>
@@ -65,11 +82,13 @@ export default function ErrorPage() {
         <button
           type="button"
           className={styles.resetButton}
-          onClick={handleReset}
+            onClick={() => void handleReset()}
+            disabled={resetting}
         >
-          スタッフ用リセット
+            {resetting ? "リセット中…" : "スタッフ用リセット"}
         </button>
 
+        {error && <p role="alert">{error}</p>}
         <p className={styles.resetNote}>
           ※ 来場者による再生成はできません
         </p>

@@ -17,7 +17,8 @@ import {
   parameters,
 } from "@/lib/constants";
 
-import { releaseCreature } from "@/lib/api";
+import { ApiRequestError, getCurrentExperience, releaseCreature } from "@/lib/api";
+import { getExperienceResult } from "@/lib/experienceSession";
 
 // 生息環境が正しいか確認する
 function isEnvironment(value: unknown): value is Environment {
@@ -44,57 +45,31 @@ export default function ResultPage() {
 
 
   useEffect(() => {
-    const saved = sessionStorage.getItem("creatureTestResult");
-
-    if (!saved) {
-      router.push("/error");
-      return;
-    }
-
-    try {
-      const result: ApiResult = JSON.parse(saved);
-
+    let live = true;
+    void getCurrentExperience().then(current => {
+      if (!live) return;
+      if (!current) {
+        router.replace("/");
+        return;
+      }
+      const result = getExperienceResult(sessionStorage, current);
+      if (!result) {
+        router.replace("/error?reason=recovery");
+        return;
+      }
       const data = result.receiveData;
-
-      if (!data) {
-        throw new Error("受信データがありません");
+      const scores = [data.temperature, data.space, data.brightness, data.food, data.predators];
+      if (!isEnvironment(data.environment) || scores.some(score => !Number.isInteger(score) || score < 1 || score > 10)) {
+        router.replace("/error");
+        return;
       }
-
-      if (!isEnvironment(data.environment)) {
-        throw new Error("生息環境が正しくありません");
-      }
-
-      // 生物情報の確認
-      if (
-        typeof result.creature_id !== "string" ||
-        !result.creature_id ||
-        !result.creature
-      ) {
-        throw new Error("生物情報が取得できませんでした");
-      }
-
-      const numbers = [
-        data.temperature,
-        data.space,
-        data.brightness,
-        data.food,
-        data.predators,
-      ];
-
-      for (const number of numbers) {
-        if (!Number.isInteger(number) || number < 1 || number > 10) {
-          throw new Error("パラメータが正しくありません");
-        }
-      }
-
-      // バックエンドから受け取ったデータをまとめて保存
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setCreatureData(result);
-
-    } catch (error) {
-      console.error("受信データの読み込みに失敗しました:", error);
-      router.push("/error");
-    }
+    }).catch(cause => {
+      if (!live) return;
+      if (cause instanceof ApiRequestError && cause.status === 401) router.replace("/register");
+      else router.replace("/error");
+    });
+    return () => { live = false; };
   }, [router]);
 
 
@@ -137,7 +112,10 @@ export default function ResultPage() {
         throw new Error("放出結果が正しくありません");
       }
     } catch (error) {
-      console.error("放出処理に失敗しました:", error);
+      if (error instanceof ApiRequestError && error.status === 401) {
+        router.replace("/register");
+        return;
+      }
       setReleaseError(error instanceof Error ? error.message : "放出に失敗しました");
       releaseLock.current = false;
       setIsReleasing(false);
@@ -217,6 +195,7 @@ export default function ResultPage() {
             {imageUrl ? (
               <Image
                 src={imageUrl}
+                unoptimized
                 alt={creatureName || "生成された生き物"}
                 width={210}
                 height={210}
