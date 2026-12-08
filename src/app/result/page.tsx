@@ -1,4 +1,3 @@
-
 "use client";
 
 import Image from "next/image";
@@ -7,8 +6,16 @@ import { useEffect, useState } from "react";
 import type { CSSProperties } from "react";
 import styles from "./result.module.css";
 
-import type { Environment, ApiResult, ReleaseData } from "@/lib/types";
-import { environmentStyles, parameters } from "@/lib/constants";
+import type {
+  Environment,
+  ApiResult,
+  ReleaseData,
+} from "@/lib/types";
+
+import {
+  environmentStyles,
+  parameters,
+} from "@/lib/constants";
 
 import { releaseCreature } from "@/lib/api";
 
@@ -21,16 +28,17 @@ export default function ResultPage() {
   const router = useRouter();
 
   // バックエンドから受け取ったデータ
-  const [creatureData, setCreatureData] = useState<ApiResult | null>(null);
+  const [creatureData, setCreatureData] =
+    useState<ApiResult | null>(null);
 
   // 来場者が入力する名前
   const [creatureName, setCreatureName] = useState("");
 
   // 放出処理中かどうか
-const [isReleasing, setIsReleasing] = useState(false);
+  const [isReleasing, setIsReleasing] = useState(false);
 
-// 放出時のエラーメッセージ
-const [releaseError, setReleaseError] = useState("");
+  // 放出時のエラーメッセージ
+  const [releaseError, setReleaseError] = useState("");
 
   useEffect(() => {
     const saved = sessionStorage.getItem("creatureTestResult");
@@ -53,6 +61,15 @@ const [releaseError, setReleaseError] = useState("");
         throw new Error("生息環境が正しくありません");
       }
 
+      // 生物情報の確認
+      if (
+        typeof result.creature_id !== "string" ||
+        !result.creature_id ||
+        !result.creature
+      ) {
+        throw new Error("生物情報が取得できませんでした");
+      }
+
       const numbers = [
         data.temperature,
         data.space,
@@ -62,7 +79,11 @@ const [releaseError, setReleaseError] = useState("");
       ];
 
       for (const number of numbers) {
-        if (!Number.isInteger(number) || number < 1 || number > 10) {
+        if (
+          !Number.isInteger(number) ||
+          number < 1 ||
+          number > 10
+        ) {
           throw new Error("パラメータが正しくありません");
         }
       }
@@ -72,69 +93,93 @@ const [releaseError, setReleaseError] = useState("");
       setCreatureData(result);
 
     } catch (error) {
-      console.error("受信データの読み込みに失敗しました:", error);
+      console.error(
+        "受信データの読み込みに失敗しました:",
+        error
+      );
+
       router.push("/error");
     }
   }, [router]);
-  
-// 生き物を放つボタン
-const handleRelease = async () => {
-  if (!creatureData || !creatureName.trim() || isReleasing) {
-    return;
-  }
 
-  if (!creatureData.creature_id) {
-    setReleaseError("生物IDが取得できませんでした");
-    return;
-  }
+  // 生き物を放つボタン
+  const handleRelease = async () => {
+    if (!creatureData || !creatureName.trim() || isReleasing) {
+      return;
+    }
 
-  setIsReleasing(true);
-  setReleaseError("");
+    if (!creatureData.creature_id) {
+      setReleaseError("生物IDが取得できませんでした");
+      return;
+    }
 
-  try {
-    // Backendへ放出リクエストを送信
-    await releaseCreature(
-      creatureData.creature_id,
-      creatureName
-    );
+    const trimmedName = creatureName.trim();
 
-    const data = creatureData.receiveData;
+    if (Array.from(trimmedName).length > 30) {
+      setReleaseError("生物名は30文字以内で入力してください");
+      return;
+    }
 
-    const releaseData: ReleaseData = {
-      id: creatureData.creature_id,
-      name: creatureName.trim(),
-      environment: data.environment,
-      parameters: {
-        temperature: data.temperature,
-        space: data.space,
-        brightness: data.brightness,
-        food: data.food,
-        predators: data.predators,
-      },
-      imageUrl: creatureData.imageUrl || "",
-      description: creatureData.creature.description || "",
-    };
+    setIsReleasing(true);
+    setReleaseError("");
 
-    // 放出成功後に生き物の情報を保存
-    sessionStorage.setItem(
-      "releasedCreature",
-      JSON.stringify(releaseData)
-    );
+    try {
+      // Backendへ放出リクエストを送信
+      // 生物IDと名前のみ送信する
+      const result = await releaseCreature(
+        creatureData.creature_id,
+        trimmedName
+      );
 
-    router.push("/reset");
+      // 放出結果を確認
+      if (!result.success) {
+        throw new Error(result.error.message);
+      }
 
-  } catch (error) {
-    console.error("生物の放出に失敗しました:", error);
+      if (
+        result.data.creature_id !== creatureData.creature_id ||
+        result.data.experience_status !== "completed"
+      ) {
+        throw new Error("放出結果が正しくありません");
+      }
 
-    setReleaseError(
-      error instanceof Error
-        ? error.message
-        : "生物の放出に失敗しました"
-    );
+      const data = creatureData.receiveData;
 
-    setIsReleasing(false);
-  }
-};
+      const releaseData: ReleaseData = {
+        id: result.data.creature_id,
+        name: trimmedName,
+        environment: creatureData.creature.environment,
+        parameters: {
+          temperature: data.temperature,
+          space: data.space,
+          brightness: data.brightness,
+          food: data.food,
+          predators: data.predators,
+        },
+        imageUrl: creatureData.imageUrl || "",
+        description: creatureData.creature.description || "",
+      };
+
+      // 放出成功後に生き物の情報を保存
+      sessionStorage.setItem(
+        "releasedCreature",
+        JSON.stringify(releaseData)
+      );
+
+      router.push("/reset");
+
+    } catch (error) {
+      console.error("生物の放出に失敗しました:", error);
+
+      setReleaseError(
+        error instanceof Error
+          ? error.message
+          : "生物の放出に失敗しました"
+      );
+
+      setIsReleasing(false);
+    }
+  };
 
   // データの読み込み待ち
   if (!creatureData) {
@@ -155,11 +200,10 @@ const handleRelease = async () => {
   };
 
   const imageUrl = creatureData.imageUrl || "";
-  const description = creatureData.description || "";
+  const description = creatureData.creature.description || "";
 
   // 環境ごとの表示情報
   const style = environmentStyles[environment];
-
 
   return (
     <main
@@ -200,7 +244,6 @@ const handleRelease = async () => {
           {description && <p>{description}</p>}
         </div>
 
-
         {/* パラメータ表示 */}
         <div className={styles.resultcontrols}>
           <div className={styles.parameterlist}>
@@ -222,7 +265,6 @@ const handleRelease = async () => {
             ))}
           </div>
 
-
           {/* 生き物の名前入力 */}
           <input
             className={styles.creatureNameInput}
@@ -231,9 +273,11 @@ const handleRelease = async () => {
             placeholder="生き物の名前を入力"
             aria-label="生き物の名前"
             value={creatureName}
-            onChange={(event) => setCreatureName(event.target.value)}
+            disabled={isReleasing}
+            onChange={(event) =>
+              setCreatureName(event.target.value)
+            }
           />
-
 
           {/* 生き物を放つボタン */}
           <button

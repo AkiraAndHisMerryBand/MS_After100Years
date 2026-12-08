@@ -16,21 +16,34 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 指定されたIDより新しいイベントを取得
+    // 指定されたIDより新しいイベントを全環境から取得
     const { data, error } = await supabase
       .from("display_events")
       .select(`
         id,
         creature_id,
+        environment,
+        display_order,
         event_type,
+        asset_id,
+        previous_asset_id,
         created_at,
-        creatures!inner (
+        creatures!display_events_creature_id_fkey!inner (
           id,
           name,
           environment,
           parameters,
           features,
-          description
+          description,
+          released_at
+        ),
+        generation_assets!display_events_asset_creature_fkey!inner (
+          id,
+          asset_type,
+          storage_path,
+          file_format,
+          file_size,
+          checksum
         )
       `)
       .gt("id", afterId)
@@ -46,17 +59,19 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const events = data ?? [];
+
     // 最後に取得したイベントID
     const lastEventId =
-      data.length > 0
-        ? data[data.length - 1].id
+      events.length > 0
+        ? events[events.length - 1].id
         : afterId;
 
     return NextResponse.json(
       {
         message: "展示イベント取得成功",
         last_event_id: lastEventId,
-        events: data,
+        events: events,
       },
       { status: 200 }
     );

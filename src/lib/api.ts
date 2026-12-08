@@ -1,7 +1,19 @@
-import type { Environment, Parameters, ApiResult } from "./types";
+import type {
+    Environment,
+    Parameters,
+    ApiResult,
+    ReleaseResult,
+} from "./types";
+
+// テスト用の端末ID
+// 将来的に端末認証で取得するIDへ置き換える
+export const DEVICE_ID = "tablet-01";
 
 // 体験を開始する
-export const createExperience = async (deviceId: string) => {
+export const createExperience = async (
+    deviceId: string,
+    environment: Environment
+): Promise<string> => {
     const response = await fetch("/api/experiences", {
         method: "POST",
         headers: {
@@ -9,23 +21,27 @@ export const createExperience = async (deviceId: string) => {
         },
         body: JSON.stringify({
             device_id: deviceId,
+            environment: environment,
         }),
     });
 
-    if (!response.ok) {
-        throw new Error(`体験開始に失敗しました（${response.status}）`);
-    }
-
     const result = await response.json();
 
-    return result.experience.id as string;
+    if (!response.ok) {
+        throw new Error(
+            result.error ||
+            `体験開始に失敗しました（${response.status}）`
+        );
+    }
+
+    return result.experience.id;
 };
 
 // バックエンドに設定データを送信する
 export const createCreature = async (
     environment: Environment,
     values: Parameters,
-    experienceId?: string
+    experienceId: string
 ): Promise<ApiResult> => {
     const requestData = {
         experience_id: experienceId,
@@ -45,11 +61,14 @@ export const createCreature = async (
         body: JSON.stringify(requestData),
     });
 
-    if (!response.ok) {
-        throw new Error(`API通信に失敗しました（${response.status}）`);
-    }
-
     const result = await response.json();
+
+    if (!response.ok) {
+        throw new Error(
+            result.error ||
+            `生物生成に失敗しました（${response.status}）`
+        );
+    }
 
     return result;
 };
@@ -58,7 +77,7 @@ export const createCreature = async (
 export const releaseCreature = async (
     creatureId: string,
     name: string
-) => {
+): Promise<ReleaseResult> => {
     const response = await fetch("/api/releases", {
         method: "POST",
         headers: {
@@ -70,11 +89,11 @@ export const releaseCreature = async (
         }),
     });
 
-    const result = await response.json();
+    const result: ReleaseResult = await response.json();
 
-    if (!response.ok) {
+    if (!response.ok || !result.success) {
         throw new Error(
-            result.error ||
+            result.error?.message ||
             `生物の放出に失敗しました（${response.status}）`
         );
     }
