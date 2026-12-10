@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { authenticateDevice, wrongDevice } from "@/lib/deviceAuth";
 import { saveCreatureAsset } from "@/lib/assetStorage";
-import { readFile } from "node:fs/promises";
+import { mockProvider } from "@/lib/ai/mock";
 
 export const runtime = "nodejs";
 
@@ -164,9 +164,10 @@ export async function POST(request: NextRequest) {
 
     // テスト画像を読み込む
     // 将来的にAIの生成画像へ置き換える
-    const fileData = await readFile(
-      "C:/asset-test/sample.png"
-    );
+    const { bytes: fileData } = await mockProvider.generateImage({
+      environment,
+      parameters,
+    });
 
     if (fileData.length === 0) {
       throw new Error("テスト画像が空です");
