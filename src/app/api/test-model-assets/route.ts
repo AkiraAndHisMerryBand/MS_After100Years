@@ -1,135 +1,77 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
-import { readFile } from "node:fs/promises";
+import { readCreatureAsset } from "@/lib/assetStorage";
 import { supabase } from "@/lib/supabase";
-import { saveCreatureAsset } from "@/lib/assetStorage";
+import { unityAssetAuthStatus } from "@/lib/unityAssetAuth";
 
 export const runtime = "nodejs";
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function POST(request: Request) {
-  // 開発環境でのみ使用可能
   if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { error: "Not Found" },
-      { status: 404 }
-    );
+    return NextResponse.json({ error: "Not Found" }, { status: 404 });
+  }
+  const auth = unityAssetAuthStatus(request);
+  if (auth !== 200) {
+    return NextResponse.json({ error: auth === 401 ? "UNITY_AUTH_REQUIRED" : "UNITY_ASSET_API_UNAVAILABLE" }, { status: auth });
   }
 
+  const body = await request.json().catch(() => null);
+  const id = body?.creature_id;
+  if (typeof id !== "string" || !uuid.test(id)) {
+    return NextResponse.json({ error: "INVALID_CREATURE_ID" }, { status: 400 });
+  }
+  const creatureId = id.toLowerCase();
+  const storagePath = creatureId + "/model.glb";
+
   try {
-    const body = await request.json();
-    const creatureId = body?.creature_id;
+    const { data: creature, error: creatureError } = await supabase
+      .from("creatures").select("id, name, environment").eq("id", creatureId).maybeSingle();
+    if (creatureError) throw creatureError;
+    if (!creature) return NextResponse.json({ error: "CREATURE_NOT_FOUND" }, { status: 404 });
 
-    // 生物IDの検証
-    const uuidPattern =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const { data: existingAsset, error: existingError } = await supabase
+      .from("generation_assets").select("id").eq("creature_id", creatureId)
+      .eq("asset_type", "model").eq("storage_path", storagePath).maybeSingle();
+    if (existingError) throw existingError;
+    if (existingAsset) return NextResponse.json({ error: "MODEL_ALREADY_REGISTERED" }, { status: 409 });
 
+    // Register the file already placed on the server SSD. No filesystem path is
+    // accepted from the request, and the original file is never copied or overwritten.
+    const fileData = await readCreatureAsset(storagePath);
     if (
-      typeof creatureId !== "string" ||
-      !uuidPattern.test(creatureId)
-    ) {
-      return NextResponse.json(
-        { error: "生物IDが正しくありません" },
-        { status: 400 }
-      );
-    }
-
-    // 生物の存在確認
-    const { data: creature, error: creatureError } =
-      await supabase
-        .from("creatures")
-        .select("id, name, environment")
-        .eq("id", creatureId)
-        .maybeSingle();
-
-    if (creatureError) {
-      throw creatureError;
-    }
-
-    if (!creature) {
-      return NextResponse.json(
-        { error: "生物が存在しません" },
-        { status: 404 }
-      );
-    }
-
-    // モデルの重複登録確認
-    const { data: existingAsset, error: existingError } =
-      await supabase
-        .from("generation_assets")
-        .select("id")
-        .eq("creature_id", creatureId)
-        .eq("asset_type", "model")
-        .eq("storage_path", `${creatureId}/model.glb`)
-        .maybeSingle();
-
-    if (existingError) {
-      throw existingError;
-    }
-
-    if (existingAsset) {
-      return NextResponse.json(
-        { error: "モデルは既に登録されています" },
-        { status: 409 }
-      );
-    }
-
-    // テスト用GLBファイルの読み込み
-    const fileData = await readFile(
-      "C:/asset-test/sample.glb"
-    );
-
-    // GLBヘッダーの確認
-    if (
-      fileData.length < 12 ||
+      fileData.length < 20 ||
       fileData.toString("ascii", 0, 4) !== "glTF" ||
       fileData.readUInt32LE(4) !== 2 ||
       fileData.readUInt32LE(8) !== fileData.length
     ) {
-      return NextResponse.json(
-        { error: "GLBファイルが正しくありません" },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "INVALID_GLB" }, { status: 400 });
     }
 
-    // ローカルストレージに保存
-    const savedAsset = await saveCreatureAsset(
-      creatureId,
-      "model.glb",
-      fileData
-    );
+    const { data: asset, error: assetError } = await supabase
+      .from("generation_assets")
+      .insert({
+        creature_id: creatureId,
+        asset_type: "model",
+        storage_path: storagePath,
+        file_format: "glb",
+        file_size: fileData.length,
+        checksum: createHash("sha256").update(fileData).digest("hex"),
+      })
+      .select()
+      .single();
 
-    // アセット情報をDBに登録
-    const { data: asset, error: assetError } =
-      await supabase
-        .from("generation_assets")
-        .insert({
-          creature_id: creatureId,
-          asset_type: "model",
-          storage_path: savedAsset.storage_path,
-          file_format: savedAsset.file_format,
-          file_size: savedAsset.file_size,
-          checksum: savedAsset.checksum,
-        })
-        .select()
-        .single();
-
-    if (assetError) {
-      throw assetError;
+    if (assetError?.code === "23505") {
+      return NextResponse.json({ error: "MODEL_ALREADY_REGISTERED" }, { status: 409 });
     }
-
-    return NextResponse.json(
-      {
-        message: "3Dモデル登録成功",
-        creature,
-        asset,
-      },
-      { status: 201 }
-    );
+    if (assetError) throw assetError;
+    return NextResponse.json({ creature, asset }, { status: 201 });
   } catch (error) {
-    console.error("3Dモデル登録エラー:", error);
-
-    return NextResponse.json(
-      { error: "3Dモデルの登録に失敗しました" },
-      { status: 500 }
-    );
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return NextResponse.json({ error: "MODEL_FILE_NOT_FOUND" }, { status: 404 });
+    }
+    console.error("Test model registration failed");
+    return NextResponse.json({ error: "MODEL_REGISTRATION_FAILED" }, { status: 500 });
   }
 }

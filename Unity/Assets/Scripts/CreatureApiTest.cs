@@ -74,8 +74,85 @@ public class CreatureApiTest : MonoBehaviour
         public string checksum;
     }
 
+    // Opt-in smoke preview; the normal event/GLB flow is unchanged.
+    private Texture2D imagePreview;
+
+    private IEnumerator LoadImagePreview(string assetId)
+    {
+        string token = Environment.GetEnvironmentVariable("UNITY_ASSET_API_TOKEN");
+
+        if (!Guid.TryParseExact(assetId, "D", out Guid id) ||
+            string.IsNullOrWhiteSpace(token))
+        {
+            Debug.LogError("PNG preview needs an asset ID and UNITY_ASSET_API_TOKEN.", this);
+            yield break;
+        }
+
+        var uri = new Uri(new Uri(apiUrl), "/api/unity/assets/" + id.ToString("D"));
+        if (uri.Scheme != Uri.UriSchemeHttps &&
+            !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
+        {
+            Debug.LogError("PNG preview requires HTTPS outside loopback.", this);
+            yield break;
+        }
+
+        using (var request = UnityWebRequestTexture.GetTexture(uri, true))
+        {
+            request.timeout = 10;
+            request.redirectLimit = 0;
+            request.SetRequestHeader("Authorization", "Bearer " + token);
+            yield return request.SendWebRequest();
+
+            if (request.result != UnityWebRequest.Result.Success)
+            {
+                Debug.LogError("PNG preview request failed: HTTP " + request.responseCode, this);
+                yield break;
+            }
+
+            imagePreview = DownloadHandlerTexture.GetContent(request);
+            if (imagePreview == null)
+            {
+                Debug.LogError("PNG preview could not decode the image.", this);
+                yield break;
+            }
+
+            Debug.Log("Unity PNG preview ready: " + id + " (" +
+                imagePreview.width + "x" + imagePreview.height + ")", this);
+        }
+    }
+
+    private void OnGUI()
+    {
+        if (imagePreview == null) return;
+
+        float width = Mathf.Min(320f, Screen.width - 24f);
+        float height = Mathf.Min(240f, Screen.height - 44f);
+        if (width <= 0f || height <= 0f) return;
+
+        GUI.Box(new Rect(12f, 12f, width, height + 24f), "Unity PNG preview");
+        GUI.DrawTexture(new Rect(12f, 36f, width, height), imagePreview,
+            ScaleMode.ScaleToFit, true);
+    }
+
+    private void OnDestroy()
+    {
+        if (imagePreview != null) Destroy(imagePreview);
+    }
+
     void Start()
     {
+        string origin = Environment.GetEnvironmentVariable("UNITY_DISPLAY_API_BASE_URL");
+        if (!string.IsNullOrWhiteSpace(origin))
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri baseUri) ||
+                (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+            {
+                Debug.LogError("UNITY_DISPLAY_API_BASE_URL must be an HTTP or HTTPS URL.", this);
+                return;
+            }
+
+            apiUrl = new Uri(baseUri, "/api/display").AbsoluteUri;
+        }
         StartCoroutine(GetCreatures());
     }
 
@@ -116,6 +193,29 @@ public class CreatureApiTest : MonoBehaviour
                     "展示生物取得成功！ 件数: " +
                     response.creatures.Length
                 );
+
+                string previewCreatureId =
+                    Environment.GetEnvironmentVariable("UNITY_PREVIEW_CREATURE_ID");
+                if (!string.IsNullOrWhiteSpace(previewCreatureId))
+                {
+                    if (!Guid.TryParseExact(previewCreatureId, "D", out Guid targetId))
+                    {
+                        Debug.LogError("UNITY_PREVIEW_CREATURE_ID must be a creature UUID.", this);
+                    }
+                    else
+                    {
+                        DisplayCreature selected = Array.Find(response.creatures, entry =>
+                            entry != null && entry.is_active &&
+                            entry.generation_assets?.asset_type == "image" &&
+                            entry.generation_assets.file_format == "png" &&
+                            Guid.TryParse(entry.creature_id, out Guid currentId) &&
+                            currentId == targetId);
+                        if (selected == null)
+                            Debug.LogWarning("PNG preview target is not an active display image.", this);
+                        else
+                            StartCoroutine(LoadImagePreview(selected.asset_id));
+                    }
+                }
 
                 foreach (DisplayCreature display
                     in response.creatures)

@@ -71,6 +71,6 @@ export async function GET(request: NextRequest) {
       message: "展示生物取得成功",
       creatures: data ?? [],
     },
-    { status: 200 }
+    { status: 200, headers: { "Cache-Control": "no-store" } }
   );
 }

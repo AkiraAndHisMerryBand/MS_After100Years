@@ -1,587 +1,372 @@
 using System;
-using System.IO;
 using System.Collections;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using GLTFast;
+using GLTFast.Loading;
 using UnityEngine;
 using UnityEngine.Networking;
-using GLTFast;
 
+// Keep the original component/GUID so existing scene spawn settings are preserved.
 public class CreatureEventApiTest : MonoBehaviour
 {
-    private string apiUrl =
-        "http://127.0.0.1:3000/api/display-events";
+    private const float PollSeconds = 5f;
+    private const int MaxConcurrentLoads = 3;
 
-    [SerializeField]
-    private string assetRootPath =
-        "C:/creature-assets";
+    [SerializeField] private CreatureSpawnPlanner spawnPlanner;
+    [SerializeField] private LayerMask landGroundMask = ~0;
+    [SerializeField] private float groundRayStartHeight = 50f;
+    [SerializeField] private float groundRayMaxDistance = 120f;
+    [SerializeField] private float landGroundOffset;
 
-    [SerializeField]
-    private long lastEventId = 31;
+    private Uri origin;
+    private string token;
+    private int epoch;
+    private bool snapshotUnavailable;
+    private bool configured;
+    private bool snapshotInFlight;
+    private float nextPollAt;
+    private Dictionary<string, DisplayCreature> desired = new Dictionary<string, DisplayCreature>();
+    private readonly Dictionary<string, View> visible = new Dictionary<string, View>();
+    private readonly HashSet<string> pending = new HashSet<string>();
+    private readonly Dictionary<string, Retry> retries = new Dictionary<string, Retry>();
 
-    // モデル再取得までの時間( ﾟ∀ﾟ)･∵ﾌﾞﾊｯ!!
-    [SerializeField]
-    private float pollingInterval = 300f;
-
-    [Header("スポーン位置の指定")]
-    [SerializeField]
-    private CreatureSpawnPlanner spawnPlanner;
-
-    [Header("Land 地面接地設定（Terrain / Mesh）")]
-    [Tooltip("地面判定するレイヤー（Terrainや地面MeshのColliderレイヤーを指定）")]
-    [SerializeField]
-    private LayerMask landGroundMask = ~0;
-
-    [Tooltip("地面Raycastの開始高さ（候補位置から上へ何mから下ろすか）")]
-    [SerializeField]
-    private float groundRayStartHeight = 50f;
-
-    [Tooltip("地面Raycastの最大距離")]
-    [SerializeField]
-    private float groundRayMaxDistance = 120f;
-
-    [Tooltip("地面からの高さオフセット（めり込み防止用に少し浮かせる場合など）")]
-    [SerializeField]
-    private float landGroundOffset = 0f;
-
-    // 生成済みモデルの管理
-    private Dictionary<string, GameObject> spawnedModels =
-        new Dictionary<string, GameObject>();
-
-    // 読み込んだGLBリソースの管理
-    private Dictionary<string, GltfImport> loadedModels =
-        new Dictionary<string, GltfImport>();
-
-    [Serializable]
-    public class EventResponse
+    [Serializable] private class Snapshot { public DisplayCreature[] creatures; }
+    [Serializable] private class DisplayCreature
     {
-        public string message;
-        public long last_event_id;
-        public DisplayEvent[] events;
-    }
-
-    [Serializable]
-    public class DisplayEvent
-    {
-        public long id;
         public string creature_id;
         public string environment;
-        public long display_order;
-        public string event_type;
         public string asset_id;
-        public string previous_asset_id;
-        public string created_at;
+        public bool is_active;
+        public Asset generation_assets;
 
-        public Creature creatures;
-        public GenerationAsset generation_assets;
+        public string Version => asset_id + ":" + environment;
     }
-
-    [Serializable]
-    public class Creature
+    [Serializable] private class Asset
     {
-        public string id;
-        public string name;
-        public string environment;
-        public CreatureParameters parameters;
-        public CreatureFeatures features;
-        public string description;
-        public string released_at;
-    }
-
-    [Serializable]
-    public class CreatureParameters
-    {
-        public int temperature;
-        public int space;
-        public int brightness;
-        public int food;
-        public int predators;
-    }
-
-    [Serializable]
-    public class CreatureFeatures
-    {
-        public string diet;
-        public string size;
-        public string color;
-        public int defense;
-        public int lifespan;
-        public string mobility;
-        public string reproduction;
-        public int aggressiveness;
-    }
-
-    [Serializable]
-    public class GenerationAsset
-    {
-        public string id;
         public string asset_type;
-        public string storage_path;
         public string file_format;
         public long file_size;
-        public string checksum;
+        public bool IsPng => asset_type == "image" && file_format == "png";
+        public bool IsGlb => (asset_type == "model" || asset_type == "animated_model") && file_format == "glb";
     }
 
-    void Start()
+    private class View
     {
-        Debug.Log(
-            "イベント監視開始！ after_id: " + lastEventId
-        );
+        public GameObject Object;
+        public string Version;
+        public string Environment;
+        public bool Fallback;
+        public Texture2D Texture;
+        public Sprite Sprite;
+        public GltfImport Gltf;
+    }
+    private class Retry { public string Version; public int Count; public float Next; }
 
-        StartCoroutine(PollEvents());
+    // Uploaded GLBs must be self-contained. Never let an asset initiate its own requests.
+    private sealed class EmbeddedOnly : IDownloadProvider
+    {
+        public Task<IDownload> Request(Uri url) =>
+            Task.FromException<IDownload>(new InvalidOperationException("GLB external resource is not allowed"));
+        public Task<ITextureDownload> RequestTexture(Uri url, bool nonReadable) =>
+            Task.FromException<ITextureDownload>(new InvalidOperationException("GLB external texture is not allowed"));
     }
 
-    // 定期的にAPIを呼び出す
-    IEnumerator PollEvents()
+    private void OnEnable()
     {
-        while (true)
+        string url = Environment.GetEnvironmentVariable("UNITY_DISPLAY_API_BASE_URL");
+        if (string.IsNullOrWhiteSpace(url)) url = "http://127.0.0.1:3000";
+        token = Environment.GetEnvironmentVariable("UNITY_ASSET_API_TOKEN");
+        if (!Uri.TryCreate(url, UriKind.Absolute, out origin) ||
+            (origin.Scheme != Uri.UriSchemeHttps && !(origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)) ||
+            !string.IsNullOrEmpty(origin.UserInfo) || string.IsNullOrWhiteSpace(token))
         {
-            yield return StartCoroutine(GetEvents());
-
-            yield return new WaitForSecondsRealtime(
-                pollingInterval
-            );
+            Debug.LogWarning("Unity display requires a token and a loopback HTTP or HTTPS API origin.", this);
+            return;
         }
+        // The exhibition keeps syncing even when the window loses focus.
+        Application.runInBackground = true;
+        configured = true;
+        nextPollAt = 0f;
+        Update();
     }
 
-    // 新規イベントを取得
-    IEnumerator GetEvents()
+    private void Update()
     {
-        string url = apiUrl + "?after_id=" + lastEventId;
-
-        using (UnityWebRequest request =
-            UnityWebRequest.Get(url))
-        {
-            request.timeout = 10;
-
-            yield return request.SendWebRequest();
-
-            if (request.result !=
-                UnityWebRequest.Result.Success)
-            {
-                Debug.LogError(
-                    "イベント取得失敗: " + request.error
-                );
-
-                yield break;
-            }
-
-            EventResponse response = null;
-
-            try
-            {
-                response =
-                    JsonUtility.FromJson<EventResponse>(
-                        request.downloadHandler.text
-                    );
-            }
-            catch (Exception error)
-            {
-                Debug.LogError(
-                    "JSON解析失敗: " + error.Message
-                );
-            }
-
-            if (response == null ||
-                response.events == null)
-            {
-                Debug.LogError(
-                    "レスポンス形式が不正です"
-                );
-
-                yield break;
-            }
-
-            foreach (DisplayEvent displayEvent
-                in response.events)
-            {
-                if (displayEvent.id <= lastEventId)
-                {
-                    continue;
-                }
-
-                // 非同期イベント処理
-                Task processTask =
-                    ProcessEvent(displayEvent);
-
-                // 処理完了まで待機
-                while (!processTask.IsCompleted)
-                {
-                    yield return null;
-                }
-
-                if (processTask.IsFaulted ||
-                    processTask.IsCanceled)
-                {
-                    Debug.LogError(
-                        "イベント処理失敗: " +
-                        processTask.Exception
-                    );
-
-                    // 失敗したイベントは次回再取得
-                    yield break;
-                }
-
-                // 処理成功後にイベントIDを更新
-                lastEventId = displayEvent.id;
-            }
-        }
+        if (!configured || snapshotInFlight || Time.realtimeSinceStartup < nextPollAt) return;
+        nextPollAt = Time.realtimeSinceStartup + PollSeconds;
+        snapshotInFlight = true;
+        StartCoroutine(FetchSnapshot());
     }
 
-    // イベント種別ごとの処理
-    async Task ProcessEvent(DisplayEvent displayEvent)
+    private IEnumerator FetchSnapshot()
     {
-        Creature creature = displayEvent.creatures;
-        GenerationAsset asset =
-            displayEvent.generation_assets;
-
-        if (creature == null || asset == null)
-        {
-            throw new Exception(
-                "必要な生物・アセット情報が不足しています"
-            );
-        }
-
-        switch (displayEvent.event_type)
-        {
-            case "added":
-
-                Debug.Log(
-                    "【新規生物取得成功！】" +
-                    "\nイベントID: " + displayEvent.id +
-                    "\n生物ID: " + displayEvent.creature_id +
-                    "\n生物名: " + creature.name +
-                    "\n生息環境: " + displayEvent.environment +
-                    "\n展示順序: " + displayEvent.display_order +
-                    "\nアセット種別: " + asset.asset_type +
-                    "\n保存パス: " + asset.storage_path
-                );
-
-                await LoadAsset(displayEvent);
-
-                break;
-
-            case "removed":
-
-                Debug.Log(
-                    "【展示生物の削除】" +
-                    "\n生物ID: " + displayEvent.creature_id +
-                    "\n生物名: " + creature.name
-                );
-
-                RemoveModel(displayEvent.creature_id);
-
-                break;
-
-            case "asset_updated":
-
-                Debug.Log(
-                    "【展示アセットの更新】" +
-                    "\n生物名: " + creature.name +
-                    "\n旧アセットID: " +
-                        displayEvent.previous_asset_id +
-                    "\n新アセットID: " +
-                        displayEvent.asset_id +
-                    "\nアセット種別: " + asset.asset_type +
-                    "\n保存パス: " + asset.storage_path
-                );
-
-                await LoadAsset(displayEvent);
-
-                break;
-
-            default:
-
-                throw new Exception(
-                    "未対応のイベント種別: " +
-                    displayEvent.event_type
-                );
-        }
-    }
-
-    // アセット種別ごとの読み込み
-    async Task LoadAsset(DisplayEvent displayEvent)
-    {
-        GenerationAsset asset =
-            displayEvent.generation_assets;
-
-        switch (asset.asset_type)
-        {
-            case "image":
-
-                Debug.Log(
-                    "画像アセット取得: " +
-                    asset.storage_path
-                );
-
-                // 今回は画像の実表示は行わない
-                break;
-
-            case "model":
-            case "animated_model":
-
-                await LoadGlbModel(displayEvent);
-
-                break;
-
-            default:
-
-                throw new Exception(
-                    "未対応のアセット種別: " +
-                    asset.asset_type
-                );
-        }
-    }
-
-    // GLBモデルの読み込み
-    async Task LoadGlbModel(DisplayEvent displayEvent)
-    {
-        string creatureId = displayEvent.creature_id;
-
-        GenerationAsset asset =
-            displayEvent.generation_assets;
-
-        if (!Guid.TryParse(creatureId, out _))
-        {
-            throw new Exception("生物IDが不正です");
-        }
-
-        string expectedFileName =
-            asset.asset_type == "animated_model"
-                ? "animated_model.glb"
-                : "model.glb";
-
-        string expectedPath =
-            creatureId + "/" + expectedFileName;
-
-        if (asset.file_format != "glb" ||
-            asset.storage_path != expectedPath)
-        {
-            throw new Exception(
-                "GLBの保存パスまたは形式が不正です"
-            );
-        }
-
-        // APIから取得した相対パスを絶対パスに変換
-        string modelPath = Path.GetFullPath(
-            Path.Combine(
-                assetRootPath,
-                asset.storage_path
-            )
-        );
-
-        Debug.Log(
-            "GLB読み込み開始: " + modelPath
-        );
-
-        if (!File.Exists(modelPath))
-        {
-            throw new Exception(
-                "GLBファイルが存在しません: " +
-                modelPath
-            );
-        }
-
-        if (new FileInfo(modelPath).Length != asset.file_size)
-        {
-            throw new Exception(
-                "GLBファイルサイズが一致しません"
-            );
-        }
-
-        GltfImport gltf = new GltfImport();
-
-        GameObject modelObject = null;
-
         try
         {
-            bool loaded = await gltf.Load(
-                new Uri(modelPath).AbsoluteUri
-            );
-
-            if (!loaded)
+            using (var request = UnityWebRequest.Get(new Uri(origin, "/api/display")))
             {
-                throw new Exception(
-                    "GLB読み込み失敗"
-                );
+                request.timeout = 5;
+                request.redirectLimit = 0;
+                yield return request.SendWebRequest();
+                ApplyResponse(request);
             }
-
-            // モデルの親オブジェクトを生成
-            modelObject = new GameObject(
-                displayEvent.creatures.name
-            );
-
-            modelObject.SetActive(false);
-
-            modelObject.transform.SetParent(
-                transform,
-                true
-            );
-
-            bool instantiated =
-                await gltf.InstantiateMainSceneAsync(
-                    modelObject.transform
-                );
-
-            if (!instantiated)
-            {
-                throw new Exception(
-                    "3Dモデル生成失敗"
-                );
-            }
-
-            // 環境・カメラ視界・距離・地面接地を考慮したスポーン位置を適用
-            ApplySpawnTransform(
-                modelObject,
-                displayEvent.environment
-            );
-
-            // 新モデルの生成成功後に旧モデルを削除
-            RemoveModel(creatureId);
-
-            spawnedModels[creatureId] = modelObject;
-            loadedModels[creatureId] = gltf;
-
-            modelObject.SetActive(true);
-
-            Debug.Log(
-                "【3Dモデル展示成功！！】" +
-                "\n生物名: " +
-                    displayEvent.creatures.name +
-                "\n生物ID: " + creatureId +
-                "\n生息環境: " +
-                    displayEvent.environment +
-                "\nスポーン座標: " +
-                    modelObject.transform.position +
-                "\n保存パス: " + modelPath
-            );
         }
-        catch
+        finally { snapshotInFlight = false; }
+    }
+
+    private void ApplyResponse(UnityWebRequest request)
+    {
+        if (request.result != UnityWebRequest.Result.Success)
         {
-            if (modelObject != null)
+            MarkSnapshotUnavailable("HTTP " + request.responseCode);
+            return;
+        }
+
+        Snapshot response;
+        try { response = JsonUtility.FromJson<Snapshot>(request.downloadHandler.text); }
+        catch (Exception)
+        {
+            MarkSnapshotUnavailable("invalid JSON");
+            return;
+        }
+        var rows = response?.creatures;
+        if (rows == null)
+        {
+            MarkSnapshotUnavailable("missing display list");
+            return;
+        }
+        var next = new Dictionary<string, DisplayCreature>();
+        foreach (var row in rows)
+        {
+            if (row == null || !Guid.TryParseExact(row.creature_id, "D", out Guid creatureId) ||
+                !Guid.TryParseExact(row.asset_id, "D", out Guid assetId) ||
+                (row.environment != "land" && row.environment != "cave" && row.environment != "ocean"))
             {
-                Destroy(modelObject);
+                MarkSnapshotUnavailable("invalid display item");
+                return;
             }
+            if (!row.is_active) continue;
+            row.creature_id = creatureId.ToString("D");
+            row.asset_id = assetId.ToString("D");
+            next[row.creature_id] = row;
+        }
 
-            gltf.Dispose();
+        snapshotUnavailable = false;
+        desired = next;
+        foreach (string id in new List<string>(visible.Keys))
+            if (!desired.ContainsKey(id)) Remove(id);
+        foreach (string id in new List<string>(retries.Keys))
+            if (!desired.ContainsKey(id)) retries.Remove(id);
 
-            throw;
+        // A slow or missing asset does not stop snapshot polling or block other creatures.
+        foreach (DisplayCreature row in desired.Values)
+        {
+            if (pending.Count >= MaxConcurrentLoads) break;
+            if (row.generation_assets == null ||
+                (!row.generation_assets.IsPng && !row.generation_assets.IsGlb) ||
+                pending.Contains(row.creature_id)) continue;
+            if (visible.TryGetValue(row.creature_id, out View view) &&
+                view.Version == row.Version && !view.Fallback) continue;
+            if (retries.TryGetValue(row.creature_id, out Retry retry) &&
+                retry.Version == row.Version && Time.realtimeSinceStartup < retry.Next) continue;
+            pending.Add(row.creature_id);
+            _ = LoadView(row, epoch);
         }
     }
 
-    // スポーン座標と向きの決定（landはTerrain/Meshへ接地）
-    private void ApplySpawnTransform(
-        GameObject modelObject,
-        string environment)
+    private void MarkSnapshotUnavailable(string reason)
     {
-        Vector3 spawnPos = Vector3.zero;
-        Quaternion spawnRot = Quaternion.identity;
-
-        if (spawnPlanner != null &&
-            spawnPlanner.TryCalculateSpawnPose(
-                environment,
-                out Vector3 plannedPos,
-                out Quaternion plannedRot))
-        {
-            spawnPos = plannedPos;
-            spawnRot = plannedRot;
-        }
-
-        if (IsLandEnvironment(environment))
-        {
-            spawnPos = SnapToLandGround(spawnPos);
-        }
-
-        modelObject.transform.SetPositionAndRotation(
-            spawnPos,
-            spawnRot
-        );
+        if (!snapshotUnavailable) Debug.LogWarning("Display snapshot unavailable: " + reason, this);
+        snapshotUnavailable = true;
     }
 
-    private bool IsLandEnvironment(string environment)
+    private bool IsCurrent(DisplayCreature row, int loadEpoch) =>
+        this != null && loadEpoch == epoch && desired.TryGetValue(row.creature_id, out var current) &&
+        row.Version == current.Version;
+
+    private Uri AssetUri(DisplayCreature row, bool fallback) =>
+        new Uri(origin, "/api/unity/assets/" + row.asset_id + (fallback ? "?fallback=image" : ""));
+
+    private async Task LoadView(DisplayCreature row, int loadEpoch)
     {
-        if (string.IsNullOrEmpty(environment))
+        View candidate = null;
+        try
         {
-            return true;
-        }
-
-        return environment.Trim().ToLowerInvariant() == "land";
-    }
-
-    // Terrain / Mesh の地面にRaycastで接地させる
-    private Vector3 SnapToLandGround(Vector3 candidatePos)
-    {
-        Vector3 rayOrigin = new Vector3(
-            candidatePos.x,
-            candidatePos.y + groundRayStartHeight,
-            candidatePos.z
-        );
-
-        if (Physics.Raycast(
-            rayOrigin,
-            Vector3.down,
-            out RaycastHit hit,
-            groundRayMaxDistance,
-            landGroundMask,
-            QueryTriggerInteraction.Ignore))
-        {
-            return new Vector3(
-                candidatePos.x,
-                hit.point.y + landGroundOffset,
-                candidatePos.z
-            );
-        }
-
-        Debug.LogWarning(
-            "Land地面Raycastがヒットしませんでした。候補座標をそのまま使用します: " +
-            candidatePos
-        );
-        return candidatePos;
-    }
-
-    // 生成済みモデルの削除
-    void RemoveModel(string creatureId)
-    {
-        if (spawnedModels.TryGetValue(
-            creatureId,
-            out GameObject model))
-        {
-            if (model != null)
+            if (row.generation_assets.IsGlb)
             {
-                model.SetActive(false);
-                Destroy(model);
+                try { candidate = await LoadModel(row); }
+                catch (Exception error)
+                {
+                    if (!IsCurrent(row, loadEpoch)) return;
+                    ScheduleRetry(row, error is InvalidOperationException ? error.Message : error.GetType().Name);
+                    if (visible.TryGetValue(row.creature_id, out var old) &&
+                        old.Environment == row.environment)
+                        return; // Keep the last successful image/model in place.
+                    candidate = await LoadImage(row, true);
+                }
             }
+            else candidate = await LoadImage(row, false);
 
-            spawnedModels.Remove(creatureId);
+            if (!IsCurrent(row, loadEpoch)) return;
+            var target = candidate.Object.transform;
+            if (visible.TryGetValue(row.creature_id, out var previous) &&
+                previous.Environment == row.environment)
+                target.SetPositionAndRotation(previous.Object.transform.position, previous.Object.transform.rotation);
+            else
+                Place(target, row.environment);
+
+            Remove(row.creature_id);
+            visible[row.creature_id] = candidate;
+            candidate.Object.SetActive(true);
+            Debug.Log("Unity exhibit ready: " + row.creature_id + " " + row.environment + " " +
+                (candidate.Fallback ? "PNG fallback" : row.generation_assets.IsGlb ? "GLB" : "PNG"), this);
+            if (!candidate.Fallback) retries.Remove(row.creature_id);
+            candidate = null;
         }
-
-        if (loadedModels.TryGetValue(
-            creatureId,
-            out GltfImport gltf))
+        catch (Exception error)
         {
-            gltf.Dispose();
-
-            loadedModels.Remove(creatureId);
+            if (IsCurrent(row, loadEpoch) &&
+                (!retries.TryGetValue(row.creature_id, out var retry) ||
+                 retry.Version != row.Version || retry.Next <= Time.realtimeSinceStartup)) ScheduleRetry(row, error is InvalidOperationException ? error.Message : error.GetType().Name);
+        }
+        finally
+        {
+            DisposeView(candidate);
+            if (loadEpoch == epoch) pending.Remove(row.creature_id);
         }
     }
 
-    // 終了時のリソース解放
-    void OnDestroy()
+    private void ScheduleRetry(DisplayCreature row, string reason)
     {
-        foreach (GameObject model in spawnedModels.Values)
+        int count = 1;
+        if (retries.TryGetValue(row.creature_id, out var retry) && retry.Version == row.Version)
+            count = retry.Count + 1;
+        retries[row.creature_id] = new Retry { Version = row.Version,
+            Count = count % 3, Next = Time.realtimeSinceStartup + (count >= 3 ? 30f : PollSeconds) };
+        if (count == 1) Debug.LogWarning("Exhibit asset pending: " + row.creature_id + " (" + reason + ")", this);
+    }
+
+    private void PrepareRequest(UnityWebRequest request)
+    {
+        request.timeout = 15;
+        request.redirectLimit = 0;
+        request.SetRequestHeader("Authorization", "Bearer " + token);
+    }
+
+    private View CreateView(DisplayCreature row)
+    {
+        var root = new GameObject("Exhibit " + row.creature_id);
+        root.SetActive(false);
+        root.transform.SetParent(transform, false);
+        return new View { Object = root, Version = row.Version, Environment = row.environment };
+    }
+
+    private async Task<View> LoadImage(DisplayCreature row, bool fallback)
+    {
+        using (var request = UnityWebRequestTexture.GetTexture(AssetUri(row, fallback), true))
         {
-            if (model != null)
+            PrepareRequest(request);
+            await request.SendWebRequest();
+            if (request.result != UnityWebRequest.Result.Success || this == null || !isActiveAndEnabled)
+                throw new InvalidOperationException("PNG request failed: HTTP " + request.responseCode);
+            var texture = DownloadHandlerTexture.GetContent(request);
+            if (texture == null) throw new InvalidOperationException("PNG decode failed");
+            View view = null;
+            try
             {
-                Destroy(model);
+                view = CreateView(row);
+                view.Fallback = fallback;
+                view.Texture = texture;
+                view.Sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height),
+                    new Vector2(0.5f, 0f), texture.height / 1.6f, 0, SpriteMeshType.FullRect);
+                var renderer = view.Object.AddComponent<SpriteRenderer>();
+                renderer.sprite = view.Sprite;
+                return view;
+            }
+            catch
+            {
+                if (view == null) Destroy(texture);
+                else DisposeView(view);
+                throw;
             }
         }
+    }
 
-        foreach (GltfImport gltf in loadedModels.Values)
+    private async Task<View> LoadModel(DisplayCreature row)
+    {
+        using (var request = UnityWebRequest.Get(AssetUri(row, false)))
         {
-            gltf.Dispose();
+            PrepareRequest(request);
+            await request.SendWebRequest();
+            if (request.result != UnityWebRequest.Result.Success || this == null || !isActiveAndEnabled)
+                throw new InvalidOperationException("GLB request failed: HTTP " + request.responseCode);
+            byte[] model = request.downloadHandler.data;
+            if (model == null || model.Length < 12 || model.LongLength != row.generation_assets.file_size ||
+                model[0] != 'g' || model[1] != 'l' || model[2] != 'T' || model[3] != 'F')
+                throw new InvalidOperationException("Invalid GLB");
+            var view = CreateView(row);
+            try
+            {
+                view.Gltf = new GltfImport(new EmbeddedOnly());
+                if (!await view.Gltf.Load(model) || !await view.Gltf.InstantiateMainSceneAsync(view.Object.transform) ||
+                    view.Object.GetComponentInChildren<Renderer>(true) == null)
+                    throw new InvalidOperationException("GLB could not be instantiated");
+                return view;
+            }
+            catch
+            {
+                DisposeView(view);
+                throw;
+            }
         }
+    }
 
-        spawnedModels.Clear();
-        loadedModels.Clear();
+    private void Place(Transform target, string environment)
+    {
+        Vector3 position = transform.position;
+        Quaternion rotation = Quaternion.identity;
+        if (spawnPlanner != null)
+            spawnPlanner.TryCalculateSpawnPose(environment, out position, out rotation);
+
+        if (environment == "land" &&
+            Physics.Raycast(position + Vector3.up * groundRayStartHeight, Vector3.down, out RaycastHit hit,
+                groundRayMaxDistance, landGroundMask, QueryTriggerInteraction.Ignore))
+            position = hit.point + Vector3.up * landGroundOffset;
+
+        target.SetPositionAndRotation(position, rotation);
+    }
+
+    private void Remove(string id)
+    {
+        if (!visible.TryGetValue(id, out var view)) return;
+        visible.Remove(id);
+        DisposeView(view);
+    }
+
+    private static void DisposeView(View view)
+    {
+        if (view == null) return;
+        if (view.Object != null)
+        {
+            view.Object.SetActive(false);
+            Destroy(view.Object);
+        }
+        if (view.Sprite != null) Destroy(view.Sprite);
+        if (view.Texture != null) Destroy(view.Texture);
+        view.Gltf?.Dispose();
+    }
+
+    private void OnDisable()
+    {
+        ++epoch;
+        configured = false;
+        StopAllCoroutines();
+        snapshotInFlight = false;
+        desired.Clear();
+        pending.Clear();
+        retries.Clear();
+        snapshotUnavailable = false;
+        foreach (View view in visible.Values) DisposeView(view);
+        visible.Clear();
     }
 }
