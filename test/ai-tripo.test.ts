@@ -123,11 +123,12 @@ test("Tripo v3 HTTP contract without credentials or credits", async t => {
   const png = (await mockProvider.generateImage(input)).bytes;
   const glb = (await mockProvider.generateModel({ bytes: png, contentType: "image/png" })).bytes;
   type Scenario = "success" | "bad_image" | "untrusted_image" | "model_failed" | "model_invalid" |
-    "image_timeout" | "credits" | "poll_recovers" | "poll_exhausts" | "post_busy" | "poll_waits";
+    "image_slow" | "credits" | "poll_recovers" | "poll_many_errors" | "post_busy" | "poll_waits";
   let scenario: Scenario = "success";
   let imagePolls = 0;
   let modelPolls = 0;
   let createCount = 0;
+  let retryAfterStarted = 0;
   const failures: unknown[] = [];
   let imagePublished = false;
 
@@ -152,21 +153,25 @@ test("Tripo v3 HTTP contract without credentials or credits", async t => {
         case "/v3/tasks/image-id":
           assert.equal(req.method, "GET");
           imagePolls++;
-          if (scenario === "poll_waits") {
-            res.setHeader("Retry-After", "30");
+          if (scenario === "poll_waits" && imagePolls === 1) {
+            retryAfterStarted = performance.now();
+            res.setHeader("Retry-After", "1");
             return json({ code: 1007 }, 429);
+          }
+          if (scenario === "poll_waits") {
+            assert(performance.now() - retryAfterStarted >= 990);
           }
           if (scenario === "poll_recovers" && imagePolls === 1) {
             res.setHeader("X-RateLimit-Reset", String(Math.floor(Date.now() / 1_000)));
             return json({ code: 1007 }, 429);
           }
-          if (scenario === "poll_exhausts" || (scenario === "poll_recovers" && imagePolls === 2)) {
+          if ((scenario === "poll_many_errors" && imagePolls <= 5) || (scenario === "poll_recovers" && imagePolls === 2)) {
             return json({ code: 999 }, 503);
           }
           return ok({
             task_id: "image-id",
             credits_consumed: 5.25,
-            status: scenario === "image_timeout" || imagePolls === 1 ? "running" : "success",
+            status: (scenario === "image_slow" && imagePolls < 8) || imagePolls === 1 ? "running" : "success",
             output: {
               generated_image_url: scenario === "untrusted_image"
                 ? "https://127.0.0.1/image" : "https://cdn.tripo3d.ai/assets/image",
@@ -219,8 +224,8 @@ test("Tripo v3 HTTP contract without credentials or credits", async t => {
       return fetch(new URL(url.pathname, origin), init);
     };
     const provider = createTripoProvider({
-      apiKey: "fake-test-key", fetcher, imagePoll: { intervalMs: 5, timeoutMs: 2_000 },
-      modelPoll: { intervalMs: 5, timeoutMs: 2_000 },
+      apiKey: "fake-test-key", fetcher, imagePoll: { intervalMs: 5 },
+      modelPoll: { intervalMs: 5 },
     });
     assert.throws(() => createTripoProvider({ apiKey: " " }), /TRIPO_API_KEY/);
     await assert.rejects(provider.generateModel({ bytes: png, contentType: "image/png" }), /image task/);
@@ -244,6 +249,19 @@ test("Tripo v3 HTTP contract without credentials or credits", async t => {
     assert.equal(imagePolls, 2);
     assert.equal(modelPolls, 2);
     assert.equal(createCount, 2);
+
+    await t.test("model polling waits for a terminal state", async () => {
+      reset("success");
+      const diagnostic = createTripoProvider({
+        apiKey: "fake-test-key", fetcher,
+        imagePoll: { intervalMs: 5 },
+        modelPoll: { intervalMs: 5 },
+      });
+      const result = await generateCreature(diagnostic, input, () => { imagePublished = true; });
+      assert.equal(result.status, "COMPLETED");
+      assert.equal(modelPolls, 2);
+      assert.equal(createCount, 2);
+    });
 
     const failed = await run("model_failed");
     assert.equal(failed.status, "FALLBACK_2D");
@@ -322,29 +340,18 @@ test("Tripo v3 HTTP contract without credentials or credits", async t => {
     assert.equal((await run("poll_recovers")).status, "COMPLETED");
     assert.equal(imagePolls, 3);
     assert.equal(createCount, 2);
-    await assert.rejects(run("poll_exhausts"), { httpStatus: 503 });
-    assert.equal(imagePolls, 4, "One query plus at most three retries");
-    assert.equal(createCount, 1);
+    assert.equal((await run("poll_many_errors")).status, "COMPLETED");
+    assert.equal(imagePolls, 6, "Keep the same task across extended transient errors");
+    assert.equal(createCount, 2);
     await assert.rejects(run("post_busy"), { httpStatus: 429, apiCode: 2000 });
     assert.equal(createCount, 1, "A rejected POST must not be retried either");
 
-    scenario = "image_timeout";
-    createCount = 0;
-    const fastTimeout = createTripoProvider({
-      apiKey: "fake-test-key", fetcher, imagePoll: { intervalMs: 10, timeoutMs: 150 },
-    });
-    await assert.rejects(generateCreature(fastTimeout, input), {
-      message: /timed out/, taskId: "image-id",
-    });
-    assert.equal(createCount, 1);
-
-    scenario = "poll_waits";
-    createCount = imagePolls = 0;
-    await assert.rejects(generateCreature(fastTimeout, input), {
-      message: /timed out/, taskId: "image-id",
-    });
-    assert.equal(imagePolls, 1, "Do not poll again before Retry-After");
-    assert.equal(createCount, 1);
+    assert.equal((await run("image_slow")).status, "COMPLETED");
+    assert.equal(imagePolls, 8);
+    assert.equal(createCount, 2);
+    assert.equal((await run("poll_waits")).status, "COMPLETED");
+    assert.equal(imagePolls, 2);
+    assert.equal(createCount, 2);
     assert.deepEqual(failures, []);
   } finally {
     server.closeAllConnections();
@@ -376,7 +383,6 @@ test("mock provider selection stays development-only and generates both fixtures
 
 test("live Tripo: generate one creature (uses credits)", {
   skip: process.env.TRIPO_RUN_PAID_SMOKE !== "1",
-  timeout: 9 * 60_000 + 30_000,
 }, async t => {
   const apiKey = process.env.TRIPO_API_KEY?.trim();
   assert(apiKey, "Set TRIPO_API_KEY before running the paid smoke test");

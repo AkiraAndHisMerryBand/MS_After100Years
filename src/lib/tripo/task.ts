@@ -28,7 +28,7 @@ export async function downloadTripoAsset(
   }
 }
 
-const MAX_CONSECUTIVE_QUERY_RETRIES = 3;
+const MAX_QUERY_BACKOFF_MS = 60_000;
 
 function isTransientQueryError(error: unknown): boolean {
   if (error instanceof TripoError) {
@@ -40,7 +40,7 @@ function isTransientQueryError(error: unknown): boolean {
 
 export type PollOptions = {
   intervalMs?: number;
-  timeoutMs?: number;
+
 };
 
 export async function runTripoTask(
@@ -48,50 +48,46 @@ export async function runTripoTask(
   path: GenerationPath,
   body: object,
   outputKey: OutputKey,
-  { intervalMs = 5_000, timeoutMs = 180_000 }: PollOptions = {},
+  { intervalMs = 5_000 }: PollOptions = {},
 ): Promise<TaskOutput> {
-  if (!Number.isInteger(intervalMs) || intervalMs < 1 ||
-      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
-    throw new RangeError("Invalid Tripo polling options");
+  if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_QUERY_BACKOFF_MS) {
+    throw new RangeError("Invalid Tripo polling interval");
   }
-
-  const deadline = performance.now() + timeoutMs;
-  const signal = AbortSignal.timeout(timeoutMs);
   let taskId: string | undefined;
   let creditsConsumed: number | undefined;
   try {
     // Do not retry POST: a network failure may occur after a billable task is created.
-    const created = await client.request(path, body, signal);
+    const created = await client.request(path, body);
     const id = created.task_id;
     if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) {
       throw new TripoError("Invalid Tripo task ID");
     }
     taskId = id;
     let consecutiveRetries = 0;
-    while (!signal.aborted && performance.now() < deadline) {
+    for (;;) {
       let task: Record<string, unknown>;
       try {
-        task = await client.request(`/tasks/${id}`, undefined, signal);
+        task = await client.request(`/tasks/${id}`);
         consecutiveRetries = 0;
       } catch (error) {
-        if (signal.aborted || !isTransientQueryError(error) ||
-            consecutiveRetries >= MAX_CONSECUTIVE_QUERY_RETRIES) throw error;
+        if (!isTransientQueryError(error)) throw error;
 
-        const backoff = intervalMs * 2 ** consecutiveRetries++;
+        const backoff = Math.min(MAX_QUERY_BACKOFF_MS, intervalMs * 2 ** consecutiveRetries);
+        consecutiveRetries = Math.min(consecutiveRetries + 1, 16);
         const indicated = error instanceof TripoError ? error.retryAfterMs ?? 0 : 0;
-        const wait = Math.max(backoff, indicated);
-        // If the next allowed poll would miss the deadline, only wait for the abort.
-        if (wait >= deadline - performance.now()) {
-          await sleep(timeoutMs, undefined, { signal });
-          break;
+        let wait = Math.max(backoff, indicated);
+        // Node timers must not overflow and retry immediately on large Retry-After values.
+        while (wait > 2_000_000_000) {
+          await sleep(2_000_000_000);
+          wait -= 2_000_000_000;
         }
-        await sleep(wait, undefined, { signal });
+        await sleep(wait);
         continue;
       }
       if (task.task_id !== id || typeof task.status !== "string") {
         throw new TripoError("Invalid Tripo task status response");
       }
-      const failed = ["failed", "cancelled", "banned", "expired"].includes(task.status);
+      const failed = ["failed", "cancelled", "canceled", "banned", "expired"].includes(task.status);
       if (task.status === "success" || failed) {
         const credits = task.credits_consumed;
         if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0) {
@@ -110,14 +106,10 @@ export async function runTripoTask(
         throw new TripoError(`Tripo task ended: ${task.status}`, undefined, code);
       }
 
-      // Unknown states also get a bounded wait, as recommended by Tripo.
-      await sleep(intervalMs, undefined, { signal });
+      await sleep(intervalMs);
     }
   } catch (error) {
-    if (!signal.aborted) {
-      if (taskId) throw withTaskDetails(error, taskId, creditsConsumed);
-      throw error;
-    }
+    if (taskId) throw withTaskDetails(error, taskId, creditsConsumed);
+    throw error;
   }
-  throw new TripoError("Tripo task timed out", undefined, undefined, { taskId, creditsConsumed });
 }

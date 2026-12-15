@@ -16,7 +16,7 @@ export function createTripoProvider(options: {
   return {
     generateImage: input => generateTripoImage(client, input, options.imagePoll),
     generateModel: image => generateTripoModel(
-      client, image, options.modelPoll ?? { timeoutMs: 300_000 },
+      client, image, options.modelPoll,
     ),
   };
 }
