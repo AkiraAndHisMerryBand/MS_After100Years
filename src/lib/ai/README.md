@@ -46,6 +46,17 @@ if (result.status === "COMPLETED") {
 生成POSTは再送しない。待機タイムアウトはTripo上の実行を取り消さないため、ジョブ全体を無条件で再投入しない。
 [Tripoのレート制限](https://developers.tripo3d.ai/en/docs/rate-limits)
 
+### 体験画面から切り替える
+
+通常の `POST /api/creatures` もサーバー側の `AI_PROVIDER` を参照する。設定変更後はサーバーを再起動。
+
+- 開発：`AI_PROVIDER=mock` + `npm run dev`。既存の固定画像で放出を確認できる。通常ルートのモックは画像のみ。
+- 実生成：`AI_PROVIDER=tripo` とチャージ先アカウントの `TRIPO_API_KEY` をサーバーに設定。既存の Supabase と `ASSET_ROOT_PATH`、端末認証の設定は別途必要。
+- 未設定・無効な設定は 503。自動でモックに切り替えない。
+- Tripo の画像は最初に PNG で保存して返す。3D はレスポンス後に生成し、登録が完了したら放出済みの画像展示を GLB に差し替える。3D で失敗しても画像は残る。
+- 3D の後続処理は Next.js の `after` を使う。本番はサーバーの処理時間上限を確認すること。再起動や強制終了をまたぐ再開は実装していない。同じ体験の生成を無条件に再送しない。
+
+
 ## 動作確認（Node 24）
 
 通常のクレジット不要テスト：

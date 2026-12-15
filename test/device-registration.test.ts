@@ -84,12 +84,15 @@ const { registerHooks } = nodeModule as typeof nodeModule & {
 };
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === "@/lib/supabase") {
+    if (specifier === "@/lib/supabase" || specifier === "../supabase") {
       return { url: "data:text/javascript,export const supabase=globalThis.deviceRouteTestDb", shortCircuit: true };
     }
     if (specifier === "next/server") return next("next/server.js", context);
     if (specifier.startsWith("@/")) return next(new URL(`../src/${specifier.slice(2)}.ts`, import.meta.url).href, context);
     if (context.parentURL === import.meta.url && specifier.startsWith("../src/")) {
+      return next(specifier + ".ts", context);
+    }
+    if (context.parentURL?.includes("/src/lib/") && /^\.{1,2}\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) {
       return next(specifier + ".ts", context);
     }
     return next(specifier, context);

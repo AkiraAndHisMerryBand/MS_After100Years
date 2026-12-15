@@ -227,6 +227,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (process.env.AI_PROVIDER === "tripo") {
+      try {
+        const { promoteReleasedCreatureModel } = await import("@/lib/ai/exhibition");
+        await promoteReleasedCreatureModel(creature_id);
+      } catch {
+        console.error("放出後に3D表示を選択できませんでした");
+      }
+    }
+
     // ⑩ API仕様書に準拠した成功レスポンス
     return NextResponse.json(
       {
