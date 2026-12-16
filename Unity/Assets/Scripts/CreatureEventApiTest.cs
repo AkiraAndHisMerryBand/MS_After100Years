@@ -74,16 +74,24 @@ public class CreatureEventApiTest : MonoBehaviour
 
     private void OnEnable()
     {
+        configured = false;
         string url = Environment.GetEnvironmentVariable("UNITY_DISPLAY_API_BASE_URL");
         if (string.IsNullOrWhiteSpace(url)) url = "http://127.0.0.1:3000";
         token = Environment.GetEnvironmentVariable("UNITY_ASSET_API_TOKEN");
-        if (!Uri.TryCreate(url, UriKind.Absolute, out origin) ||
-            (origin.Scheme != Uri.UriSchemeHttps && !(origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)) ||
-            !string.IsNullOrEmpty(origin.UserInfo) || string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(token))
         {
-            Debug.LogWarning("Unity display requires a token and a loopback HTTP or HTTPS API origin.", this);
-            return;
+            Debug.LogWarning("Unity display: UNITY_ASSET_API_TOKEN is missing in the Unity process. Use the display launcher or restart Unity from a configured environment.", this);
         }
+
+        bool validOrigin = Uri.TryCreate(url, UriKind.Absolute, out origin) &&
+            !string.IsNullOrWhiteSpace(origin.Host) &&
+            (origin.Scheme == Uri.UriSchemeHttps || (origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)) &&
+            string.IsNullOrEmpty(origin.UserInfo);
+        if (!validOrigin)
+        {
+            Debug.LogWarning("Unity display: UNITY_DISPLAY_API_BASE_URL is invalid. Use loopback HTTP on this PC or an HTTPS origin.", this);
+        }
+        if (!validOrigin || string.IsNullOrWhiteSpace(token)) return;
         // The exhibition keeps syncing even when the window loses focus.
         Application.runInBackground = true;
         configured = true;
