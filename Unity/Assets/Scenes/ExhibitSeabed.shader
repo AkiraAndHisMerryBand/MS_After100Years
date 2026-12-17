@@ -78,7 +78,13 @@ Shader "Exhibition/Seabed"
                 half light = 0.53 + 0.47 * saturate(dot(surface, normalize(half3(-.52, .72, .46))));
                 float ripple = sin(dot(p, float2(1.85, 1.32)) + 1.65 * sin(dot(p, float2(.9, -.65))));
                 light += 0.10 * smoothstep(.78, 1, ripple) * drift;
+                // World-space sand ripples fade into silt; no stretched decals in the swim corridor.
+                float sandPhase = dot(p, float2(3.85, 6.35))
+                                  + 1.45 * sin(dot(p, float2(.81, -.49))) + .58 * sin(p.y * 1.14);
+                float sandPatch = smoothstep(.08, .8, drift) * smoothstep(.58, .94, n.y);
                 float depth = distance(_WorldSpaceCameraPos, i.positionWS);
+                float rippleBed = sin(sandPhase) * sandPatch * (1 - smoothstep(17, 36, depth));
+                sediment *= 1 + rippleBed * .14;
                 float haze = smoothstep(13, 68, depth);
                 half3 fill = 0;
                 #if defined(_ADDITIONAL_LIGHTS)

@@ -30,10 +30,33 @@ public class CreatureSpawnPlanner : MonoBehaviour
     private const int GroundLayer = 0;
     private const int ObstacleLayer = 1;
     private const int GroundMask = 1 << GroundLayer;
-    private const int AllScenery = GroundMask | (1 << ObstacleLayer);
+    private const int ObstacleMask = 1 << ObstacleLayer;
+    private const int AllScenery = GroundMask | ObstacleMask;
     private const float Pad = .055f;
+    private const float CaveGroundClearance = .012f;
+    private const float CaveFloorSkin = .04f;
+    private const float CavePreferredFloorVariation = .10f;
     private readonly Collider[] hits = new Collider[1];
     private readonly Dictionary<EnvironmentSpawnConfig, Scenery> scenery = new Dictionary<EnvironmentSpawnConfig, Scenery>();
+
+    private sealed class PlacementTrace
+    {
+        private readonly Dictionary<string, int> reasons = new Dictionary<string, int>();
+        public bool Reject(string reason)
+        {
+            reasons.TryGetValue(reason, out int n);
+            reasons[reason] = n + 1;
+            return false;
+        }
+
+        public void Report(Transform target, bool placed)
+        {
+            var summary = new List<string>();
+            foreach (var reason in reasons) summary.Add(reason.Key + "=" + reason.Value);
+            Debug.Log("Cave placement check: " + target.name + " " + (placed ? "placed" : "blocked") +
+                "; scale=" + target.localScale.x.ToString("0.00") + "; " + string.Join(", ", summary), target);
+        }
+    }
 
     private sealed class Scenery
     {
@@ -41,6 +64,35 @@ public class CreatureSpawnPlanner : MonoBehaviour
         public PhysicsScene Physics => Scene.GetPhysicsScene();
         public bool HasGround;
         public readonly Dictionary<Transform, Transform> Copies = new Dictionary<Transform, Transform>();
+    }
+
+    public bool TryPlaceModel(Transform target, string environment, Transform previous = null)
+    {
+        bool cave = environment == "cave";
+        bool ocean = environment == "ocean" || environment == "sea";
+        if ((cave || ocean) && target && TryMeasure(target, out var model))
+        {
+            // A long swimmer need not be extra-large just because its body is shallow.
+            float size = cave ? model.size.y : Mathf.Max(model.size.x, Mathf.Max(model.size.y, model.size.z));
+            float targetSize = cave ? .89f : 1.25f;
+            float maxScale = cave ? 1.5f : 1.25f;
+            float fitScale = size > .001f ? Mathf.Clamp(targetSize / size, 1f, maxScale) : 1f;
+            float preferredScale = ocean ? 1.15f * fitScale : fitScale;
+            if (preferredScale > 1f)
+            {
+                Vector3 originalScale = target.localScale;
+                target.localScale = originalScale * preferredScale;
+                if (TryPlace(target, environment, previous)) return true;
+                // On the seabed, try the previous size before falling back to the raw GLB size.
+                if (ocean && fitScale > 1f)
+                {
+                    target.localScale = originalScale * fitScale;
+                    if (TryPlace(target, environment, previous)) return true;
+                }
+                target.localScale = originalScale;
+            }
+        }
+        return TryPlace(target, environment, previous);
     }
 
     // Measure the inactive view once. Local renderer bounds include the offset of a GLB's
@@ -54,11 +106,49 @@ public class CreatureSpawnPlanner : MonoBehaviour
             world = BuildScenery(cfg);
             scenery.Add(cfg, world);
         }
-        if (!world.HasGround) return false;
-        if (previous && Accept(cfg, world.Physics, model, previous.position, previous.rotation))
+        var trace = Application.isEditor && environment == "cave" ? new PlacementTrace() : null;
+        if (!world.HasGround)
         {
-            target.SetPositionAndRotation(previous.position, previous.rotation);
-            return true;
+            trace?.Reject("missing ground collider");
+            trace?.Report(target, false);
+            return false;
+        }
+        bool preferFlatGround = cfg.snapToGround && cfg.environmentName == "cave";
+        bool hasFloorFallback = false;
+        Vector3 floorFallback = default;
+        Quaternion floorFallbackRotation = default;
+        if (previous)
+        {
+            Vector3 p = previous.position;
+            Quaternion r = previous.rotation;
+            if (!preferFlatGround)
+            {
+                if (Accept(cfg, world.Physics, model, p, r))
+                {
+                    target.SetPositionAndRotation(p, r);
+                    return true;
+                }
+            }
+            else
+            {
+                Bounds rotated = RotateBounds(model, r);
+                Bounds box = new Bounds(p + rotated.center, rotated.size);
+                if (GroundHeight(cfg, world.Physics, box, out float y, out float variation, out _))
+                {
+                    p.y += y + CaveGroundClearance - box.min.y;
+                    if (Accept(cfg, world.Physics, model, p, r))
+                    {
+                        if (variation <= CavePreferredFloorVariation)
+                        {
+                            target.SetPositionAndRotation(p, r);
+                            return true;
+                        }
+                        hasFloorFallback = true;
+                        floorFallback = p;
+                        floorFallbackRotation = r;
+                    }
+                }
+            }
         }
 
         var cam = cfg.targetCamera;
@@ -86,17 +176,36 @@ public class CreatureSpawnPlanner : MonoBehaviour
             // The sampled point is the visible center, not an arbitrary source pivot.
             p -= rotated.center;
             p.y += cfg.verticalOffset;
+            float variation = 0f;
             if (cfg.snapToGround)
             {
                 var box = new Bounds(p + rotated.center, rotated.size);
-                if (!GroundHeight(world.Physics, box, out float y)) continue;
-                p.y += y + .045f - box.min.y;
+                if (!GroundHeight(cfg, world.Physics, box, out float y, out variation, out _))
+                {
+                    trace?.Reject("Rock1C ray missed");
+                    continue;
+                }
+                p.y += y + GroundClearance(cfg) - box.min.y;
             }
-            if (!Accept(cfg, world.Physics, model, p, rotation)) continue;
+            if (!Accept(cfg, world.Physics, model, p, rotation, trace)) continue;
+            if (preferFlatGround && variation > CavePreferredFloorVariation)
+            {
+                if (!hasFloorFallback)
+                {
+                    hasFloorFallback = true;
+                    floorFallback = p;
+                    floorFallbackRotation = rotation;
+                }
+                continue;
+            }
             target.SetPositionAndRotation(p, rotation);
+            trace?.Report(target, true);
             return true;
         }
-        return false;
+        trace?.Report(target, hasFloorFallback);
+        if (!hasFloorFallback) return false;
+        target.SetPositionAndRotation(floorFallback, floorFallbackRotation);
+        return true;
     }
 
     private sealed class Wanderer
@@ -157,8 +266,8 @@ public class CreatureSpawnPlanner : MonoBehaviour
     {
         bool land = w.Config.snapToGround;
         bool cave = w.Config.environmentName == "cave";
-        float speed = land ? .58f : cave ? .40f : .72f;
-        float turnSpeed = land ? 96f : cave ? 85f : 75f;
+        float speed = cave ? .40f : land ? .58f : .72f;
+        float turnSpeed = cave ? 85f : land ? 96f : 75f;
         Vector3 center = w.Target.position + w.Target.rotation * w.Model.center;
         if (!w.HasGoal)
         {
@@ -198,8 +307,8 @@ public class CreatureSpawnPlanner : MonoBehaviour
 
     private bool FindWalkableSegment(Wanderer w, Vector3 center, bool land, bool cave)
     {
-        float roam = land ? 2.8f : cave ? 2.05f : 3.45f;
-        float reach = land ? 2.15f : cave ? 1.35f : 2.65f;
+        float roam = cave ? 2.05f : land ? 2.8f : 3.45f;
+        float reach = cave ? 1.35f : land ? 2.15f : 2.65f;
         float rise = land ? 0f : cave ? .30f : .53f;
         for (int k = 0; k < 12; k++)
         {
@@ -246,8 +355,8 @@ public class CreatureSpawnPlanner : MonoBehaviour
         {
             var rotated = RotateBounds(w.Model, rotation);
             var box = new Bounds(pivot + rotated.center, rotated.size);
-            if (!GroundHeight(w.World, box, out float y)) return false;
-            pivot.y += y + .045f - box.min.y;
+            if (!GroundHeight(w.Config, w.World, box, out float y, out _, out _)) return false;
+            pivot.y += y + GroundClearance(w.Config) - box.min.y;
         }
         float depth = w.Config.targetCamera.WorldToViewportPoint(pivot + rotation * w.Model.center).z;
         return depth >= w.Config.minDistance - .48f && depth <= w.Config.maxDistance + .48f &&
@@ -292,30 +401,56 @@ public class CreatureSpawnPlanner : MonoBehaviour
         return rotated;
     }
 
-    private bool Accept(EnvironmentSpawnConfig cfg, PhysicsScene world, Bounds model, Vector3 pivot, Quaternion rotation)
+    private bool Accept(EnvironmentSpawnConfig cfg, PhysicsScene world, Bounds model, Vector3 pivot, Quaternion rotation, PlacementTrace trace = null)
     {
         Bounds rotated = RotateBounds(model, rotation);
         Bounds box = new Bounds(rotated.center + pivot, rotated.size);
-        if (!GroundHeight(world, box, out float ground) || box.min.y < ground + .02f) return false;
-        if (cfg.snapToGround && box.min.y > ground + .15f) return false;
+        bool caveGround = cfg.snapToGround && cfg.environmentName == "cave";
+        if (!GroundHeight(cfg, world, box, out float ground, out _, out float peak)) return trace?.Reject("Rock1C ray missed") ?? false;
+        if (caveGround)
+        {
+            // Use the floor directly below the creature. Reject a high edge instead of
+            // lifting the entire model to that edge.
+            if (box.min.y < ground + .004f || box.min.y > ground + .045f ||
+                peak > box.min.y + CaveFloorSkin) return trace?.Reject("Rock1C uneven or clearance") ?? false;
+        }
+        else
+        {
+            if (box.min.y < ground + .02f) return false;
+            if (cfg.snapToGround && box.min.y > ground + .15f) return false;
+        }
         if (cfg.surfaceLimit && box.max.y > cfg.surfaceLimit.position.y - .10f) return false;
 
         // Horizontal clearance and headroom; do not pad through the ground the feet rest on.
         Vector3 extents = box.extents + new Vector3(Pad, Pad * .5f, Pad);
-        if (world.OverlapBox(box.center + Vector3.up * (Pad * .5f), extents, hits,
-                Quaternion.identity, AllScenery, QueryTriggerInteraction.Ignore) != 0) return false;
+        Vector3 clearanceCenter = box.center + Vector3.up * (Pad * .5f);
+        if (world.OverlapBox(clearanceCenter, extents, hits, Quaternion.identity,
+                caveGround ? ObstacleMask : AllScenery, QueryTriggerInteraction.Ignore) != 0)
+            return trace?.Reject("obstacle " + hits[0].name) ?? false;
+        if (caveGround)
+        {
+            // Only the contact skin along the very bottom may touch an uneven floor.
+            // Pebbles and other obstacles still test against the entire original box.
+            float skin = Mathf.Min(CaveFloorSkin, box.size.y * .2f);
+            Vector3 groundExtents = extents - Vector3.up * (skin * .5f);
+            if (world.OverlapBox(clearanceCenter + Vector3.up * (skin * .5f), groundExtents,
+                    hits, Quaternion.identity, GroundMask, QueryTriggerInteraction.Ignore) != 0)
+                return trace?.Reject("Rock1C surface overlap") ?? false;
+        }
 
         var cam = cfg.targetCamera;
         for (int i = 0; i < 8; i++)
         {
             Vector3 uv = cam.WorldToViewportPoint(pivot + rotation * Corner(model, i));
             if (uv.z <= cam.nearClipPlane || uv.z >= cam.farClipPlane ||
-                uv.x < .018f || uv.x > .982f || uv.y < .018f || uv.y > .982f) return false;
+                uv.x < .018f || uv.x > .982f || uv.y < .018f || uv.y > .982f)
+                return trace?.Reject("outside camera") ?? false;
         }
         // The center (and two interior points) must not be hidden by scenery.
         Vector3 right = cam.transform.right * Vector3.Dot(box.extents, Abs(cam.transform.right)) * .64f;
-        return ClearSight(world, cam, box.center) &&
+        bool clear = ClearSight(world, cam, box.center) &&
             ClearSight(world, cam, box.center + right) && ClearSight(world, cam, box.center - right);
+        return clear || (trace?.Reject("camera occlusion") ?? false);
     }
 
     private static Vector3 Abs(Vector3 v) => new Vector3(Mathf.Abs(v.x), Mathf.Abs(v.y), Mathf.Abs(v.z));
@@ -328,9 +463,17 @@ public class CreatureSpawnPlanner : MonoBehaviour
             AllScenery, QueryTriggerInteraction.Ignore);
     }
 
-    private static bool GroundHeight(PhysicsScene world, Bounds b, out float highest)
+    private static float GroundClearance(EnvironmentSpawnConfig cfg) =>
+        cfg.environmentName == "cave" ? CaveGroundClearance : .045f;
+
+    private static bool GroundHeight(EnvironmentSpawnConfig cfg, PhysicsScene world, Bounds b,
+        out float height, out float variation, out float highest)
     {
+        height = 0f;
         highest = float.NegativeInfinity;
+        float lowest = float.PositiveInfinity;
+        float center = 0f;
+        variation = 0f;
         for (int x = -1; x <= 1; x++)
         for (int z = -1; z <= 1; z++)
         {
@@ -338,7 +481,11 @@ public class CreatureSpawnPlanner : MonoBehaviour
             if (!world.Raycast(from, Vector3.down, out RaycastHit hit, 100f, GroundMask, QueryTriggerInteraction.Ignore))
                 return false;
             highest = Mathf.Max(highest, hit.point.y);
+            lowest = Mathf.Min(lowest, hit.point.y);
+            if (x == 0 && z == 0) center = hit.point.y;
         }
+        height = cfg.snapToGround && cfg.environmentName == "cave" ? center : highest;
+        variation = highest - lowest;
         return true;
     }
 
@@ -380,6 +527,8 @@ public class CreatureSpawnPlanner : MonoBehaviour
                 Mathf.Pow(cfg.maxDistance * 1.8f + 5f, 2f)) continue;
             var clone = CopyTransform(world, mf.transform).gameObject;
             if (clone.GetComponent<Collider>()) continue;
+            // Only the configured groundSurface (Rock1C in the cave) supports
+            // placement and movement. Decorative rocks stay collision-only.
             clone.layer = ground ? GroundLayer : ObstacleLayer;
             clone.AddComponent<MeshCollider>().sharedMesh = mf.sharedMesh;
             count++;

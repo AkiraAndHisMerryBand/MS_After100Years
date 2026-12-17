@@ -229,7 +229,10 @@ public class CreatureEventApiTest : MonoBehaviour
             visible.TryGetValue(row.creature_id, out var previous);
             Transform previousPose = previous != null && previous.Environment == row.environment
                 ? previous.Object.transform : null;
-            if (!spawnPlanner || !spawnPlanner.TryPlace(candidate.Object.transform, row.environment, previousPose))
+            bool placed = spawnPlanner && (candidate.Gltf != null
+                ? spawnPlanner.TryPlaceModel(candidate.Object.transform, row.environment, previousPose)
+                : spawnPlanner.TryPlace(candidate.Object.transform, row.environment, previousPose));
+            if (!placed)
             {
                 ScheduleRetry(row, "no clear spawn position");
                 if (previousPose || !row.generation_assets.IsGlb || candidate.Fallback) return;
