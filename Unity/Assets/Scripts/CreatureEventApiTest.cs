@@ -14,10 +14,6 @@ public class CreatureEventApiTest : MonoBehaviour
     private const int MaxConcurrentLoads = 3;
 
     [SerializeField] private CreatureSpawnPlanner spawnPlanner;
-    [SerializeField] private LayerMask landGroundMask = ~0;
-    [SerializeField] private float groundRayStartHeight = 50f;
-    [SerializeField] private float groundRayMaxDistance = 120f;
-    [SerializeField] private float landGroundOffset;
 
     private Uri origin;
     private string token;
@@ -216,16 +212,24 @@ public class CreatureEventApiTest : MonoBehaviour
             else candidate = await LoadImage(row, false);
 
             if (!IsCurrent(row, loadEpoch)) return;
-            var target = candidate.Object.transform;
-            if (visible.TryGetValue(row.creature_id, out var previous) &&
-                previous.Environment == row.environment)
-                target.SetPositionAndRotation(previous.Object.transform.position, previous.Object.transform.rotation);
-            else
-                Place(target, row.environment);
+            visible.TryGetValue(row.creature_id, out var previous);
+            Transform previousPose = previous != null && previous.Environment == row.environment
+                ? previous.Object.transform : null;
+            if (!spawnPlanner || !spawnPlanner.TryPlace(candidate.Object.transform, row.environment, previousPose))
+            {
+                ScheduleRetry(row, "no clear spawn position");
+                if (previousPose || !row.generation_assets.IsGlb || candidate.Fallback) return;
+                DisposeView(candidate);
+                candidate = null;
+                candidate = await LoadImage(row, true);
+                if (!IsCurrent(row, loadEpoch) ||
+                    !spawnPlanner || !spawnPlanner.TryPlace(candidate.Object.transform, row.environment)) return;
+            }
 
             Remove(row.creature_id);
             visible[row.creature_id] = candidate;
             candidate.Object.SetActive(true);
+            if (candidate.Gltf != null) spawnPlanner.BeginWander(candidate.Object.transform, row.environment);
             Debug.Log("Unity exhibit ready: " + row.creature_id + " " + row.environment + " " +
                 (candidate.Fallback ? "PNG fallback" : row.generation_assets.IsGlb ? "GLB" : "PNG"), this);
             if (!candidate.Fallback) retries.Remove(row.creature_id);
@@ -329,25 +333,11 @@ public class CreatureEventApiTest : MonoBehaviour
         }
     }
 
-    private void Place(Transform target, string environment)
-    {
-        Vector3 position = transform.position;
-        Quaternion rotation = Quaternion.identity;
-        if (spawnPlanner != null)
-            spawnPlanner.TryCalculateSpawnPose(environment, out position, out rotation);
-
-        if (environment == "land" &&
-            Physics.Raycast(position + Vector3.up * groundRayStartHeight, Vector3.down, out RaycastHit hit,
-                groundRayMaxDistance, landGroundMask, QueryTriggerInteraction.Ignore))
-            position = hit.point + Vector3.up * landGroundOffset;
-
-        target.SetPositionAndRotation(position, rotation);
-    }
-
     private void Remove(string id)
     {
         if (!visible.TryGetValue(id, out var view)) return;
         visible.Remove(id);
+        if (spawnPlanner && view.Object) spawnPlanner.EndWander(view.Object.transform);
         DisposeView(view);
     }
 
@@ -374,7 +364,11 @@ public class CreatureEventApiTest : MonoBehaviour
         pending.Clear();
         retries.Clear();
         snapshotUnavailable = false;
-        foreach (View view in visible.Values) DisposeView(view);
+        foreach (View view in visible.Values)
+        {
+            if (spawnPlanner && view.Object) spawnPlanner.EndWander(view.Object.transform);
+            DisposeView(view);
+        }
         visible.Clear();
     }
 }
