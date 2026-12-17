@@ -77,17 +77,23 @@ public class CreatureSpawnPlanner : MonoBehaviour
             float targetSize = cave ? .89f : 1.25f;
             float maxScale = cave ? 1.5f : 1.25f;
             float fitScale = size > .001f ? Mathf.Clamp(targetSize / size, 1f, maxScale) : 1f;
-            float preferredScale = ocean ? 1.15f * fitScale : fitScale;
+            float previousScale = ocean ? 1.15f * fitScale : fitScale;
+            float preferredScale = ocean ? 1.15f * previousScale : previousScale;
             if (preferredScale > 1f)
             {
                 Vector3 originalScale = target.localScale;
                 target.localScale = originalScale * preferredScale;
                 if (TryPlace(target, environment, previous)) return true;
                 // On the seabed, try the previous size before falling back to the raw GLB size.
-                if (ocean && fitScale > 1f)
+                if (ocean && previousScale > 1f)
                 {
-                    target.localScale = originalScale * fitScale;
+                    target.localScale = originalScale * previousScale;
                     if (TryPlace(target, environment, previous)) return true;
+                    if (fitScale > 1f)
+                    {
+                        target.localScale = originalScale * fitScale;
+                        if (TryPlace(target, environment, previous)) return true;
+                    }
                 }
                 target.localScale = originalScale;
             }

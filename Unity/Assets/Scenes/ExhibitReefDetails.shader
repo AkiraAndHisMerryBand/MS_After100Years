@@ -36,6 +36,19 @@ Shader "Exhibition/Reef Details"
                 float grain = sin(dot(p, float3(91.7,64.3,87.2))) * sin(dot(p, float3(47.3,-53.6,62.1)));
                 float depth = distance(p, _WorldSpaceCameraPos);
                 float haze = smoothstep(13, 48, depth);
+                if (i.tint.x >= 2.5)
+                {
+                    // Table coral has separate stem, upper, underside and accent masks.
+                    // Preserve distant water haze, but keep local shading readable.
+                    half3 navy = lerp(half3(.013,.022,.055), half3(.053,.071,.135), variation);
+                    half3 blueViolet = lerp(half3(.12,.111,.25), half3(.36,.30,.57), variation);
+                    // Offset the underwater color filter on this small rim, not on the scene lights.
+                    half3 coralRim = lerp(blueViolet, half3(3.0,.12,.054), smoothstep(0, .88, variation));
+                    half3 tableColor = i.tint.x < 3.5 ? navy * .79
+                        : i.tint.x < 4.5 ? blueViolet : i.tint.x < 5.5 ? navy : coralRim;
+                    half tableLight = .52 + .48 * saturate(dot(normal, normalize(half3(-.52,.72,.46))));
+                    return half4(lerp(tableColor * (tableLight + .09 * grain), half3(.035,.108,.15), haze * (i.tint.x >= 5.5 ? .31 : .57)), 1);
+                }
                 return half4(lerp(baseColor * (light + .04 * grain), half3(.045,.155,.19), haze), 1);
             }
             ENDHLSL
