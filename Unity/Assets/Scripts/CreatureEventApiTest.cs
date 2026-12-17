@@ -11,6 +11,7 @@ using UnityEngine.Networking;
 public class CreatureEventApiTest : MonoBehaviour
 {
     private const float PollSeconds = 5f;
+    private const string DisplayPath = "/api/display";
     private const int MaxConcurrentLoads = 3;
 
     [SerializeField] private CreatureSpawnPlanner spawnPlanner;
@@ -83,6 +84,19 @@ public class CreatureEventApiTest : MonoBehaviour
             !string.IsNullOrWhiteSpace(origin.Host) &&
             (origin.Scheme == Uri.UriSchemeHttps || (origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)) &&
             string.IsNullOrEmpty(origin.UserInfo);
+        if (origin != null && !string.IsNullOrEmpty(origin.Host) &&
+            (origin.Scheme == Uri.UriSchemeHttp || origin.Scheme == Uri.UriSchemeHttps))
+        {
+            var endpoint = new Uri(origin, DisplayPath);
+            // Log only scheme, host, port, and the fixed route. Never log credentials.
+            string safeUrl = endpoint.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) + DisplayPath;
+            string state = validOrigin && !string.IsNullOrWhiteSpace(token) ? "ready" : "blocked by configuration";
+            Debug.Log($"Unity display: API URL = {safeUrl} ({state})", this);
+        }
+        else
+        {
+            Debug.LogWarning("Unity display: API URL could not be formed from UNITY_DISPLAY_API_BASE_URL.", this);
+        }
         if (!validOrigin)
         {
             Debug.LogWarning("Unity display: UNITY_DISPLAY_API_BASE_URL is invalid. Use loopback HTTP on this PC or an HTTPS origin.", this);
@@ -107,7 +121,7 @@ public class CreatureEventApiTest : MonoBehaviour
     {
         try
         {
-            using (var request = UnityWebRequest.Get(new Uri(origin, "/api/display")))
+            using (var request = UnityWebRequest.Get(new Uri(origin, DisplayPath)))
             {
                 request.timeout = 5;
                 request.redirectLimit = 0;
@@ -215,7 +229,10 @@ public class CreatureEventApiTest : MonoBehaviour
             visible.TryGetValue(row.creature_id, out var previous);
             Transform previousPose = previous != null && previous.Environment == row.environment
                 ? previous.Object.transform : null;
-            if (!spawnPlanner || !spawnPlanner.TryPlace(candidate.Object.transform, row.environment, previousPose))
+            bool placed = spawnPlanner && (candidate.Gltf != null
+                ? spawnPlanner.TryPlaceModel(candidate.Object.transform, row.environment, previousPose)
+                : spawnPlanner.TryPlace(candidate.Object.transform, row.environment, previousPose));
+            if (!placed)
             {
                 ScheduleRetry(row, "no clear spawn position");
                 if (previousPose || !row.generation_assets.IsGlb || candidate.Fallback) return;
