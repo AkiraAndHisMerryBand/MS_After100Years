@@ -1,12 +1,17 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { authenticateDevice, wrongDevice } from "@/lib/deviceAuth";
 import { saveCreatureAsset } from "@/lib/assetStorage";
-import { mockProvider } from "@/lib/ai/mock";
+import { getGenerationProvider } from "@/lib/ai/provider";
+import type { GenerationProvider } from "@/lib/ai/types";
+import { finishCreatureModel, toDisplayPng, transitionGenerationJob } from "@/lib/ai/exhibition";
 
 export const runtime = "nodejs";
+export const maxDuration = 600;
 
 export async function POST(request: NextRequest) {
+  let claimedJobId: string | undefined;
+
   try {
     const device = await authenticateDevice(request);
     if (typeof device !== "string") return device;
@@ -45,7 +50,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 環境のバリデーション
-    if (!["ocean", "land", "cave"].includes(environment)) {
+    if (environment !== "ocean" && environment !== "land" && environment !== "cave") {
       return NextResponse.json(
         { error: "environmentが不正です" },
         { status: 400 }
@@ -151,10 +156,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      if (
-        job.status !== "QUEUED" &&
-        job.status !== "IMAGE_GENERATING"
-      ) {
+      if (job.status !== "QUEUED") {
         return NextResponse.json(
           { error: "現在の生成状態では登録できません" },
           { status: 409 }
@@ -162,16 +164,13 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // テスト画像を読み込む
-    // 将来的にAIの生成画像へ置き換える
-    const { bytes: fileData } = await mockProvider.generateImage({
-      environment,
-      parameters,
-    });
-
-    if (fileData.length === 0) {
-      throw new Error("テスト画像が空です");
+    let provider: GenerationProvider;
+    try {
+      provider = getGenerationProvider();
+    } catch {
+      return NextResponse.json({ error: "生物生成が設定されていません" }, { status: 503 });
     }
+    const generateModel = process.env.AI_PROVIDER === "tripo";
 
     // 生成ジョブがなければ作成
     if (!job) {
@@ -232,7 +231,12 @@ export async function POST(request: NextRequest) {
       job = updatedJob;
     }
 
-    // テスト用の生物特徴
+    // Claim before generation so the same experience cannot charge twice.
+    claimedJobId = job.id;
+    const image = await provider.generateImage({ environment, parameters });
+    const fileData = await toDisplayPng(image);
+
+    // 固定の表示用データ（画像からの推論値ではない）
     const features = {
       size: "M",
       mobility: "high",
@@ -245,7 +249,9 @@ export async function POST(request: NextRequest) {
     };
 
     const description =
-      "100年後の環境に適応したテスト生物";
+      generateModel
+        ? "100年後の環境をもとに生成した生物"
+        : "100年後の環境に適応したテスト生物";
 
     // 生物情報をDBに登録
     const { data: creature, error: creatureError } =
@@ -264,18 +270,7 @@ export async function POST(request: NextRequest) {
 
     if (creatureError) {
       console.error("生物登録エラー:", creatureError);
-
-      return NextResponse.json(
-        {
-          error:
-            creatureError.code === "23505"
-              ? "生物は既に登録されています"
-              : "生物の登録に失敗しました",
-        },
-        {
-          status: creatureError.code === "23505" ? 409 : 500,
-        }
-      );
+      throw new Error('Creature registration failed');
     }
 
     // 生物IDに紐づけて画像を保存
@@ -299,11 +294,7 @@ export async function POST(request: NextRequest) {
 
     if (assetError) {
       console.error("アセット登録エラー:", assetError);
-
-      return NextResponse.json(
-        { error: "アセット情報の登録に失敗しました" },
-        { status: 500 }
-      );
+      throw new Error('Image asset registration failed');
     }
 
     // 画像生成完了へ更新
@@ -320,15 +311,15 @@ export async function POST(request: NextRequest) {
 
     if (statusError || !completedJob) {
       console.error("生成状態更新エラー:", statusError);
-
-      return NextResponse.json(
-        { error: "生成状態の更新に失敗しました" },
-        { status: statusError ? 500 : 409 }
-      );
+      throw new Error('Image state update failed');
     }
 
-    console.log("生物登録成功:", creature.id);
-    console.log("画像保存成功:", asset);
+    claimedJobId = undefined;
+    if (generateModel) {
+      const jobId: string = job.id;
+      const creatureId: string = creature.id;
+      after(() => finishCreatureModel(provider, image, jobId, creatureId));
+    }
 
     // フロントへ登録結果を返す
     return NextResponse.json(
@@ -344,7 +335,12 @@ export async function POST(request: NextRequest) {
     );
 
   } catch (error) {
-    console.error("生物登録処理エラー:", error);
+    if (claimedJobId) {
+      await transitionGenerationJob(claimedJobId, "IMAGE_GENERATING", "FAILED").catch(() => {
+        console.error("画像生成の失敗状態を記録できませんでした");
+      });
+    }
+    console.error("生物登録処理エラー:", error instanceof Error ? error.name : "UnknownError");
 
     return NextResponse.json(
       { error: "生物登録処理に失敗しました" },
