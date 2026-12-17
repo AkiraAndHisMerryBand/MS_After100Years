@@ -60,12 +60,12 @@ Material:
     - _LEAFTUMBLING: 1
     - _LEAFTURBULENCE: 1
     - _LeafNoise: 0.1
-    - _LeafTurbulence: 0.1
+    - _LeafTurbulence: 0.25
     - _QueueControl: 0
     - _QueueOffset: 0
     - _Smoothness: 0.68
-    - _TumbleFrequency: 0.6
-    - _TumbleStrength: 0.012
+    - _TumbleFrequency: 0.51
+    - _TumbleStrength: 0.036
     m_Colors:
     - _AdvancedEdgeBending: {r: 0.6, g: 1.3, b: 0, a: 0}
     - _HueVariation: {r: 0, g: 0.9019608, b: 0.827451, a: 0.101960786}
